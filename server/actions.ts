@@ -384,7 +384,7 @@ export class Actions {
     const base = cleanConversationTitle(requested === 'New conversation' ? a.text.trim() || requested : requested) || 'New conversation';
     for (let attempt = 0; attempt < 100; attempt++) {
       const suffix = attempt ? ` (${attempt + 1})` : '';
-      const title = [...base].slice(0, 100 - suffix.length).join('') + suffix;
+      const title = [...base].slice(0, 100 - suffix.length).join('').trimEnd() + suffix;
       this.checkSendNotCancelled(a.id);
       if (this.gateway.protocol === 'hermes-gateway-v1') {
         const found = await this.gateway.rpc('session.list', { title, include_hidden: true, limit: 200 });
