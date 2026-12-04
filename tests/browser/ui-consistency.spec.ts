@@ -225,9 +225,9 @@ for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], 
   });
 }
 
-for (const width of [320, 1280]) {
-  test(`unconfirmed message recovery stays compact at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 844 });
+for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], [390, 480]]) {
+  test(`unconfirmed message recovery stays compact at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
     await page.route('**/api/v1/actions', route => route.abort());
     await page.goto('/#/new');
     const editor = page.getByRole('textbox', { name: 'Message Hermes', exact: true });
@@ -235,41 +235,58 @@ for (const width of [320, 1280]) {
     await page.locator('input[type=file]').setInputFiles({ name: 'journey-planning-notes.txt', mimeType: 'text/plain', buffer: Buffer.from('Synthetic planning notes') });
     await expect(page.getByRole('button', { name: 'Remove journey-planning-notes.txt' })).toBeVisible();
     await page.getByRole('button', { name: 'Send', exact: true }).click();
-    const recovery = page.locator('.outgoing-message .submission-recovery');
-    const check = recovery.getByRole('button', { name: 'Check again', exact: true });
-    await expect(check).toBeEnabled();
+    const message = page.locator('.outgoing-message');
+    const recovery = message.locator('.submission-recovery');
+    const options = recovery.getByRole('button', { name: 'Message options', exact: true });
+    const menu = page.getByRole('dialog', { name: 'Message options', exact: true });
+    const check = menu.getByRole('button', { name: 'Check again', exact: true });
+    const cancel = menu.getByRole('button', { name: 'Cancel if not yet received', exact: true });
+    await expect(options).toBeEnabled();
     await expect(recovery.getByRole('status')).toHaveText('Unconfirmed');
     await expect(page.locator('.composer-wrap .submission-recovery')).toHaveCount(0);
-    expect(Math.abs((await check.boundingBox())!.y - (await recovery.locator('summary').boundingBox())!.y)).toBeLessThan(1);
-    await check.focus(); await expect(check).toBeFocused();
+    await options.focus();
+    const messageBounds = await message.boundingBox();
+    const textBounds = await message.locator('.outgoing-text').boundingBox();
+    await page.screenshot({ path: `output/first-send/unconfirmed-compact-${width}x${height}.png` });
+    await page.keyboard.press('Enter');
+    await expect(menu).toBeVisible();
+    expect(await message.boundingBox()).toEqual(messageBounds);
+    expect(await message.locator('.outgoing-text').boundingBox()).toEqual(textBounds);
+    for (const control of [menu, check, cancel]) {
+      const bounds = (await control.boundingBox())!;
+      expect(bounds.x).toBeGreaterThanOrEqual(0);
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+      expect(bounds.y).toBeGreaterThanOrEqual(0);
+      expect(bounds.y + bounds.height).toBeLessThanOrEqual(height);
+    }
+    await page.screenshot({ path: `output/first-send/message-options-${width}x${height}.png` });
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(options).toBeFocused();
+    await options.click();
+    await page.mouse.click(10, 10);
+    await expect(menu).toHaveCount(0);
+
     let hold = true, release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    await check.evaluate(button => button.addEventListener('click', () => {
-      (window as any).holdConfirmationCheck = true;
-    }, { once: true, capture: true }));
-    await page.route('**/api/v1/state', async route => {
-      if (hold && await page.evaluate(() => !!(window as any).holdConfirmationCheck)) await gate;
+    const id = await message.getAttribute('data-outgoing-id');
+    await page.route(/\/api\/v1\/actions\/[0-9a-f-]+$/, async route => {
+      if (hold && route.request().url().endsWith(`/actions/${id}`)) await gate;
       await route.continue();
     });
     try {
+      await options.click();
       await check.click();
+      await expect(menu).toHaveCount(0);
       await expect(recovery.getByRole('status')).toHaveText('Checking…');
+      await expect(options).toBeFocused();
+      await options.click();
       await expect(check).toBeDisabled();
-      await page.screenshot({ path: `output/first-send/checking-${width}.png` });
+      await page.keyboard.press('Escape');
+      await page.screenshot({ path: `output/first-send/checking-${width}x${height}.png` });
       hold = false; release();
-      await expect(check).toBeEnabled();
       await expect(recovery.getByRole('status')).toHaveText('Unconfirmed');
-      await page.screenshot({ path: `output/first-send/unconfirmed-compact-${width}.png` });
-      await recovery.locator('summary').focus();
-      await page.keyboard.press('Enter');
-      const cancel = recovery.getByRole('button', { name: 'Cancel if not yet received', exact: true });
-      await expect(cancel).toBeVisible();
-      for (const control of [recovery, check, cancel]) {
-        const bounds = (await control.boundingBox())!;
-        expect(bounds.x).toBeGreaterThanOrEqual(0);
-        expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
-      }
-      await page.screenshot({ path: `output/first-send/unconfirmed-${width}.png` });
+      await options.click();
       await cancel.click();
       await expect(recovery).toHaveCount(0);
       await expect(editor).toHaveValue('Keep this message and attachment available while checking confirmation.');
