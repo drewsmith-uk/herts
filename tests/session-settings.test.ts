@@ -379,6 +379,35 @@ describe('settings staged until Send', () => {
     const first = send(); await expect.poll(() => store.action(first)?.receipt).toBe('rejected'); expect(writes(gateway)).toEqual([]);
     stage({ cwd: '/missing' }); const next = send(); await expect.poll(() => store.action(next)?.receipt).toBe('rejected'); expect(writes(gateway)).toEqual([]);
   });
+  it.each(['missing', 'unavailable', 'still unavailable'])('rechecks a %s model before creating a conversation', async status => {
+    const { store, gateway, actions, send } = fixture(false);
+    const model = { provider: 'configured', id: 'chosen-model' };
+    const rpc = gateway.rpc.bind(gateway);
+    gateway.rpc = async (method, params) => {
+      const reply = await rpc(method, params);
+      if (method === 'model.options') {
+        const provider = reply.providers[0];
+        if (status === 'missing') provider.models = provider.models.filter((id: string) => id !== model.id);
+        else provider.unavailable_models = [model.id];
+      }
+      return reply;
+    };
+    const cached = await actions.settings.view();
+    expect(cached.models.some(row => row.id === model.id && row.available)).toBe(false);
+    actions.settings.save(undefined, { id: randomUUID(), revision: 0, values: { model } });
+    if (status !== 'still unavailable') gateway.rpc = rpc;
+
+    const sent = send();
+    await expect.poll(() => store.action(sent)?.receipt).toBe(status === 'still unavailable' ? 'rejected' : 'accepted');
+    expect(gateway.calls.filter(call => call.method === 'model.options')).toHaveLength(2);
+    if (status === 'still unavailable') {
+      expect(store.action(sent)).toMatchObject({ text: 'Keep this message', error: expect.stringContaining('The selected model is unavailable') });
+      expect(writes(gateway)).toEqual([]);
+    } else {
+      expect(writes(gateway).map(call => call.method)).toEqual(['session.create', 'prompt.submit']);
+      expect(writes(gateway)[0].params).toMatchObject({ model: model.id, provider: model.provider });
+    }
+  });
   it('normalizes saved and live metadata without mistaking thinking-off or normal speed for missing values', () => {
     expect(sessionValues({ model: 'm', provider: 'p', reasoning_effort: 'none', fast: false, cwd: '/a' })).toEqual({ model: { id: 'm', provider: 'p' }, effort: 'none', fast: false, cwd: '/a' });
     expect(sessionValues({ model: 'm', model_config: { provider: 'p', reasoning_config: { enabled: false }, service_tier: 'normal' } }, true)).toEqual({ model: { id: 'm', provider: 'p' }, effort: 'none', fast: false });
