@@ -21,7 +21,7 @@ class FakeGateway extends EventEmitter {
       this.running = this.resumeBusy;
       return {session_id:'runtime',session_key:'stored',messages_omitted:true,info:{profile_name:this.profile},running:this.running,status:this.running?'working':'idle',auto_continue:this.resumeBusy?{attempt:1}:undefined};
     }
-    if (method === 'session.title') { this.emit('event', {type: 'session.info', session_id: 'runtime', seq: 1, payload: {}}); return { title: params.title, pending: false }; }
+    if (method === 'session.title') { this.emit('event', {type: 'session.info', session_id: 'runtime', seq: 1, payload: {}}); return { title: params.title.trim(), pending: false }; }
     if (method === 'session.activate') return { session_id: 'runtime', session_key: 'stored', info: { lazy: true }, running: this.running, queued:this.queued?{text:'Waiting message'}:undefined };
     if (method === 'approval.pending') return { approvals: this.approvals };
     if (method === 'session.control.read') return { control: {} };
@@ -335,6 +335,25 @@ describe('deliberate execution and receipts', () => {
     reject(new GatewayError('session not found',false,4001));await pending;
     expect(store.binding(taskId)).toEqual(current);
     expect(store.action(input.id)).toMatchObject({state:'running',receipt:'accepted'});
+  });
+  it('sends the first message when its suggested title ends at a space', async () => {
+    const { store, gateway, engine, taskId } = fixture();
+    const title = 'Please help me draft a practical itinerary for a week of travelling across Scotland by train or bus';
+    const input = { id: randomUUID(), taskId, kind: 'send' as const, text: `${title} with time for short walks.` };
+    store.saveContext({ ...store.context(taskId)!, title: 'New conversation' });
+
+    engine.start(input);
+    await expect.poll(() => store.action(input.id)?.receipt).toBe('accepted');
+    engine.start(input);
+
+    expect(store.context(taskId)?.link?.title).toBe(title);
+    expect(gateway.calls.filter(call => call.method === 'session.create')).toHaveLength(1);
+    expect(gateway.calls.filter(call => call.method === 'session.title')).toEqual([
+      { method: 'session.title', params: { session_id: 'runtime', title } },
+    ]);
+    expect(gateway.calls.filter(call => call.method === 'prompt.submit')).toEqual([
+      { method: 'prompt.submit', params: { session_id: 'runtime', text: input.text } },
+    ]);
   });
   it('resolves confirmed title collisions on one session and submits the message once', async () => {
     const { store, gateway, engine, taskId } = fixture();
