@@ -207,12 +207,21 @@ export class SessionSettings {
     return { revision: record.revision, values: structuredClone(values), baseline: record.baseline, applied: [], confirmedModel };
   }
   async validate(values: SessionValues, current: SessionValues = {}) {
-    const { models, profile } = await this.catalogueRead(); const effective = { ...profile, ...current, ...values };
-    const model = effective.model, row = model && models.find(m => sameSetting({ id: m.id, provider: m.provider }, model));
-    if (values.model && (!row || !row.available)) throw new GatewayError('The selected model is unavailable. Choose an available model in conversation settings.');
+    const resolveModel = ({ models, profile }: Catalogue) => {
+      const effective = { ...profile, ...current, ...values };
+      const model = effective.model;
+      const row = model && models.find(m => m.id === model.id && m.provider === model.provider);
+      return { effective, row };
+    };
+    let { effective, row } = resolveModel(await this.catalogueRead());
+    if (values.model && !row?.available) {
+      ({ effective, row } = resolveModel(await this.catalogueRead(true)));
+    }
+    if (values.model && !row?.available) throw new GatewayError('The selected model is unavailable. Choose an available model in conversation settings.');
     if (values.effort !== undefined && (!row || row.reasoning !== true || (values.effort === 'none' && row.canDisableReasoning === false))) throw new GatewayError('The selected model does not support this reasoning choice. Review conversation settings.');
     if ((values.fast === true || (values.model && effective.fast === true)) && row?.fast !== true) throw new GatewayError('Fast mode is unavailable for the selected model. Turn it off before sending.');
     if (values.cwd) { const folder = await this.directories(values.cwd); if (folder.path !== values.cwd) throw new GatewayError('Select the full, normalized folder path from the folder browser before sending.'); }
+    return row;
   }
   async beforeCreate(action: Action) {
     if (!action.settings) return;
@@ -229,7 +238,7 @@ export class SessionSettings {
     this.observe(action.taskId, live.info, binding);
     let current = sessionValues(live.info || {});
     if (live.info?.lazy) current = {}; // Lazy headers may report profile defaults, not the draft's overrides.
-    await this.validate(settings.values, current);
+    const row = await this.validate(settings.values, current);
     for (const old of this.uncertain(action.taskId, settings.revision)) {
       if (old.id === action.id) continue;
       const key = old.settings!.inFlight!;
@@ -238,7 +247,6 @@ export class SessionSettings {
     }
     for (const key of settingKeys) if (settings.values[key] !== undefined && settings.baseline?.[key] !== undefined && !sameSetting(current[key], settings.values[key]) && !sameSetting(current[key], settings.baseline[key])) throw new GatewayError('This conversation’s settings changed in Hermes. Open settings and review your choices before sending.');
     if (settings.values.model && !sameSetting(settings.values.model, current.model)) {
-      const row = (await this.catalogueRead()).models.find(m => m.id === settings.values.model!.id && m.provider === settings.values.model!.provider);
       // Hermes can reset dependent options during a switch. Retain the session's
       // current choices unless the user changed them or the new model lacks them.
       if (settings.values.effort === undefined && current.effort && row?.reasoning && !(current.effort === 'none' && row.canDisableReasoning === false)) settings.values.effort = current.effort;
