@@ -4,6 +4,8 @@ Herts is a web app for [Hermes Agent](https://hermes-agent.nousresearch.com/docs
 It brings conversations, tasks, saved articles, and bot routines into one interface.
 Run it on a Linux server and access it through a browser on a phone, tablet, or computer.
 
+![Hermes suggests an order for three photographs on the first wall of an exhibition.](docs/screenshots/desktop/02-chat.png)
+
 ## Features
 
 - **Conversations:** Start new conversations, browse history, and continue existing work. Attach files, dictate messages, and read responses aloud.
@@ -13,6 +15,17 @@ Run it on a Linux server and access it through a browser on a phone, tablet, or 
 
 Conversations is always available.
 Enable Tasks, Reading, and Bots as needed in **Settings → Plugins**.
+
+## Herts on a phone
+
+These examples show how a photographer prepares for an exhibition.
+The last screenshot shows a simulated call with the [Calls prototype](docs/calls.md).
+
+| Tasks | Bots | Call in progress |
+| --- | --- | --- |
+| [![Tasks for the exhibition](docs/screenshots/mobile/03-tasks.png)](docs/screenshots/mobile/03-tasks.png) | [![Five bot profiles and their latest messages](docs/screenshots/mobile/05-bots.png)](docs/screenshots/mobile/05-bots.png) | [![Opening night plan with call controls](docs/screenshots/mobile/06-call.png)](docs/screenshots/mobile/06-call.png) |
+
+View all screenshots for [phones](docs/screenshots/mobile) or [computers](docs/screenshots/desktop).
 
 ## Browser support
 
