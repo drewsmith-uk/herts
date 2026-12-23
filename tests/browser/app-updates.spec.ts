@@ -330,7 +330,7 @@ test('an unconfirmed submission remains recoverable and is never retried by upda
     await page.route('**/api/v1/actions', route => route.abort());
     await page.getByRole('textbox', { name: /^(Message Hermes|Add a task)$/ }).fill('Keep this unconfirmed message');
     await page.getByRole('button', { name: /^(Send|Send to Hermes)$/, exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Message options', exact: true })).toBeVisible();
   });
   const before = await calls(page), submissions = await stored(page, 'submissions');
   expect(submissions).toHaveLength(1); expect(submissions[0].confirmed).toBe(false);
@@ -340,6 +340,8 @@ test('an unconfirmed submission remains recoverable and is never retried by upda
   await expect.poll(() => version(page)).not.toBe('tasks-shell-fixture-previous');
   await expect(page.getByRole('textbox', { name: /^(Message Hermes|Add a task)$/ })).toHaveValue('Keep this unconfirmed message');
   await expect(page.getByRole('button', { name: /^(Send|Send to Hermes)$/, exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Message options', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Message options' }).getByRole('button', { name: 'Check again', exact: true })).toBeEnabled();
   expect(await stored(page, 'submissions')).toEqual(submissions);
   expect(sends).toBe(0); expect(await calls(page)).toEqual(before);
 });

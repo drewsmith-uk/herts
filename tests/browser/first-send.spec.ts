@@ -2,6 +2,8 @@ import { test, expect, type Page, type APIRequestContext } from '@playwright/tes
 
 const editor = (page: Page) => page.getByRole('textbox', { name: 'Message Hermes', exact: true });
 const send = (page: Page) => page.getByRole('button', { name: 'Send', exact: true });
+const options = (page: Page) => page.locator('.outgoing-message').getByRole('button', { name: 'Message options', exact: true });
+const check = (page: Page) => page.getByRole('dialog', { name: 'Message options', exact: true }).getByRole('button', { name: 'Check again', exact: true });
 const execution = async (request: APIRequestContext) => ((await (await request.get('http://127.0.0.1:8791/calls')).json()) as string[])
   .filter(method => ['session.create', 'session.resume', 'prompt.submit'].includes(method));
 async function creation(request: APIRequestContext, hold: boolean, fail = false) {
@@ -57,7 +59,7 @@ test('first send stays visible through delayed preparation, acknowledgement and 
     releaseContext();
     await expect.poll(async () => (await execution(request)).slice(before.length)).toEqual(['session.create']);
     await expect(message).toContainText(text);
-    await expect(page.getByRole('button', { name: 'Check again', exact: true })).toHaveCount(0);
+    await expect(options(page)).toHaveCount(0);
     releaseReceipt();
     await expect(editor(page)).toBeEnabled();
     await expect(editor(page)).toHaveValue('');
@@ -130,17 +132,20 @@ test('an unconfirmed first send keeps its message offline without repeating the 
   await editor(page).fill(text);
   await page.evaluate(() => navigator.serviceWorker.ready);
   await send(page).click();
-  await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeVisible();
+  await expect(options(page)).toBeVisible();
   await expect(page.locator('.outgoing-message')).toContainText(text);
   await expect(page.locator('.composer-note')).toHaveCount(0);
   await editor(page).focus();
   await expect(send(page)).toBeDisabled();
-  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await options(page).click();
+  await check(page).click();
   await context.setOffline(true);
   await page.reload();
   await expect(page.locator('.outgoing-message')).toContainText(text);
-  await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeInViewport();
+  await expect(options(page)).toBeInViewport();
+  await options(page).click();
+  await expect(check(page)).toBeDisabled();
+  await page.keyboard.press('Escape');
   await page.screenshot({ path: 'output/first-send/unconfirmed-offline-390.png' });
   await expect(editor(page)).toHaveValue(text);
   expect((await savedDraft(page)).text).toBe(text);
@@ -148,7 +153,7 @@ test('an unconfirmed first send keeps its message offline without repeating the 
   await expect(send(page)).toBeDisabled();
   await context.setOffline(false);
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Check again', exact: true })).toBeVisible();
+  await expect(options(page)).toBeVisible();
   expect(attempts).toBe(1);
   expect(await execution(request)).toEqual(before);
 });
@@ -205,20 +210,25 @@ test('confirmation checks preserve edits and recover automatically without anoth
   await editor(page).fill(text);
   await send(page).click();
   const message = page.locator('.outgoing-message');
-  await expect(message.getByRole('button', { name: 'Check again', exact: true })).toBeVisible();
+  await expect(options(page)).toBeVisible();
   await expect(page.locator('[data-history-message].from-user')).toContainText(text);
   await expect(message).toContainText(text);
   await editor(page).fill('Keep my next draft while the previous message is confirmed.');
   await context.setOffline(true);
-  await expect(message.getByRole('button', { name: 'Check again', exact: true })).toBeDisabled();
+  await options(page).click();
+  await expect(check(page)).toBeDisabled();
+  await page.keyboard.press('Escape');
   reveal = true;
   try {
     await context.setOffline(false);
     await expect.poll(() => checking).toBe(true);
+    await expect(message.getByRole('status')).toHaveText('Unconfirmed');
+    await options(page).click();
+    await check(page).click();
     await expect(message.getByRole('status')).toHaveText('Checking…');
     await expect(send(page)).toBeDisabled();
     release();
-    await expect(page.getByRole('button', { name: 'Check again', exact: true })).toHaveCount(0);
+    await expect(options(page)).toHaveCount(0);
     await expect(message).toHaveCount(0);
     await expect(editor(page)).toHaveValue('Keep my next draft while the previous message is confirmed.');
     expect(sends).toBe(1);

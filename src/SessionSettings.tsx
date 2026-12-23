@@ -10,7 +10,7 @@ import { useUpdatePreparation, useUpdateWork } from './updateSafety';
 
 const labels: Record<Effort, string> = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 const cachedView = (view: SettingsView): SettingsView => ({ ...view, source: (view.source === 'live' || view.source === 'current') ? 'saved' : view.source, sources: Object.fromEntries(Object.entries(view.sources || Object.fromEntries(Object.keys(view.current).map(key => [key, (view.source === 'live' || view.source === 'current') ? 'live' : 'saved']))).map(([key, source]) => [key, (source === 'live' || source === 'current') ? 'last-known' : source])) });
-type CachedModels = NonNullable<SettingsView['catalogue']> & Pick<SettingsView, 'models'>;
+type CachedModels = NonNullable<SettingsView['catalogue']> & Pick<SettingsView, 'models'> & { settings?: SessionValues };
 const catalogueKey = (profile: string) => `settings-models:${profile}`;
 
 async function cacheSettingsView(key: string, view: SettingsView) {
@@ -18,8 +18,8 @@ async function cacheSettingsView(key: string, view: SettingsView) {
     if (view.catalogue) {
       const key = catalogueKey(view.catalogue.profile);
       const saved = (await db.kv.get(key))?.value as CachedModels | undefined;
-      if (!saved || saved.updatedAt < view.catalogue.updatedAt) {
-        await db.kv.put({ key, value: { ...view.catalogue, models: view.models } satisfies CachedModels });
+      if (!saved || saved.updatedAt < view.catalogue.updatedAt || (saved.updatedAt === view.catalogue.updatedAt && !saved.settings)) {
+        await db.kv.put({ key, value: { ...view.catalogue, models: view.models, settings: view.profile } satisfies CachedModels });
       }
     }
     await db.kv.put({ key, value: view });
@@ -30,7 +30,7 @@ function useSettingsView(context?: ConversationContext) {
   const contextId = context?.id;
   const state = useApp(), [view, setView] = useState<SettingsView>(), [error, setError] = useState(''), [loading, setLoading] = useState(false);
   const [catalogue, setCatalogue] = useState<CachedModels>();
-  const profile = view?.catalogue?.profile || context?.profile || state.gateway.profile;
+  const profile = context?.profile || state.gateway.profile || view?.catalogue?.profile;
   useEffect(() => {
     if (!profile) return;
     const subscription = liveQuery(() => db.kv.get(catalogueKey(profile))).subscribe(row => setCatalogue(row?.value));
@@ -56,17 +56,29 @@ function useSettingsView(context?: ConversationContext) {
   const settings = state.snapshot.sessionSettings || emptySettings();
   const change = `${settings.defaults.revision}:${contextId ? settings.conversations[contextId]?.revision || 0 : ''}:${JSON.stringify(state.actions.filter(a => a.taskId === contextId && a.kind === 'send').slice(0, 1).map(a => [a.id, a.receipt, a.state === 'finished' || a.state === 'failed', a.settings]))}`;
   useEffect(() => { void refresh(); }, [contextId, state.online, state.gateway.online, change]);
-  const models = catalogue && catalogue.profile === profile && catalogue.updatedAt >= (view?.catalogue?.updatedAt ?? 0) ? catalogue.models : view?.models;
-  const merged = view ? { ...(state.online && state.gateway.online ? view : cachedView(view)), models: models || [], defaults: settings.defaults, pending: contextId ? settings.conversations[contextId] || { revision: 0, values: {} } : view.pending } : undefined;
+  const cached = catalogue?.profile === profile ? catalogue : undefined;
+  const latest = cached && cached.updatedAt >= (view?.catalogue?.updatedAt ?? 0) ? cached : undefined;
+  const pending = contextId ? settings.conversations[contextId] || { revision: 0, values: {} } : view?.pending;
+  const merged: SettingsView | undefined = view
+    ? { ...(state.online && state.gateway.online ? view : cachedView(view)), models: latest?.models || view.models,
+        profile: latest?.settings || view.profile, defaults: settings.defaults, pending: pending || view.pending }
+    : context && !context.link && cached && pending
+      ? { models: cached.models, profile: cached.settings || {}, defaults: settings.defaults, pending,
+          current: {}, source: 'profile', available: false, uncertain: false }
+      : undefined;
   return { view: merged, error, loading, refresh };
 }
 
 export function SessionSettingsControls({ context, onOpen, onClose, showStatus = true }: { showStatus?: boolean; context: ConversationContext; onOpen: () => void; onClose: () => void }) {
   const state = useApp(), { view, error, loading, refresh } = useSettingsView(context), [editing, setEditing] = useState(false);
-  const local = state.settingsPending?.find(p => p.contextId === context.id), values = view ? effectiveSettings(view, !context.link) : {};
-  const pending = hasSettings(view?.pending.values), saving = state.actions.some(a => a.taskId === context.id && a.kind === 'send' && a.receipt === 'pending');
+  const local = state.settingsPending?.find(p => p.contextId === context.id);
+  const settings = state.snapshot.sessionSettings;
+  const pendingValues = settings?.conversations[context.id]?.values;
+  const values = view ? effectiveSettings(view, !context.link)
+    : { ...(!context.link && !context.botChat ? settings?.defaults.values : {}), ...pendingValues };
+  const pending = hasSettings(pendingValues), saving = state.actions.some(a => a.taskId === context.id && a.kind === 'send' && a.receipt === 'pending');
   function open() { onOpen(); setEditing(true); if (!loading) void refresh(); }
-  const model = values.model?.id || view?.modelName || (loading ? 'Loading settings…' : 'Model unknown');
+  const model = values.model?.id || view?.modelName || (context.link ? 'Model unknown' : 'Hermes default');
   const effort = `${values.effort ? labels[values.effort].toLowerCase() : 'effort unknown'}${values.fast === true ? ' · fast' : ''}`;
   const wireEffort = view?.wireEffort && !pending && view.wireEffort !== values.effort ? ` → ${view.wireEffort}` : '';
   const saved = view?.sources ? Object.values(view.sources).some(source => source === 'saved' || source === 'last-known') : view?.source === 'saved';
@@ -104,7 +116,7 @@ function SettingsDialog({ context, latest, reload, close }: { context?: Conversa
   const [search, setSearch] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false), [browsing, setBrowsing] = useState(false);
   const [folder, setFolder] = useState<{ path: string; parent: string | null; directories: { name: string; path: string }[] }>();
   const work = useUpdateWork(); useUpdatePreparation({ blocked: () => 'Finish or cancel the conversation settings dialog before updating.' });
-  const inherited = defaults ? view.profile : context.link ? view.current : { ...view.profile, ...view.defaults.values };
+  const inherited = defaults ? latest.profile : context.link ? view.current : { ...latest.profile, ...latest.defaults.values };
   const effective = { ...inherited, ...values }, choice = effective.model;
   const selected = latest.models.find(m => m.id === choice?.id && m.provider === choice?.provider);
   const unsupported = values.effort !== undefined && (selected?.reasoning !== true || (values.effort === 'none' && selected.canDisableReasoning === false))
@@ -135,7 +147,7 @@ function SettingsDialog({ context, latest, reload, close }: { context?: Conversa
     try { const next = await reload(); if (next) { setView(next); setRevision(defaults ? next.defaults.revision : next.pending.revision); setReviewed(next.available && (next.source !== 'unknown' || !!next.current.model)); } else setError('Settings could not be refreshed. Try again.'); }
     finally { setBusy(false); }
   }
-  const inheritedSource = (key: keyof SessionValues) => context?.link ? 'Current session setting' : !defaults && view.defaults.values[key] !== undefined ? 'Herts default' : 'Hermes default';
+  const inheritedSource = (key: keyof SessionValues) => context?.link ? 'Current session setting' : !defaults && latest.defaults.values[key] !== undefined ? 'Herts default' : 'Hermes default';
   const inheritLabel = (key: keyof SessionValues) => context?.link ? 'Keep current session setting' : `Use ${inheritedSource(key)}`;
   return <DialogFrame className="session-settings-dialog form-dialog" size="wide" aria-labelledby="session-settings-title" close={close} busy={busy}>
     <form onSubmit={event => { event.preventDefault(); void work(save()); }}>

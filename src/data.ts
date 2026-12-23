@@ -108,7 +108,6 @@ export interface State {
     settingsPending?: PendingSettings[];
     online: boolean;
     connectionChecked?: boolean;
-    checkingStatus?: boolean;
     syncActive?: boolean;
     syncError?: string;
     stateRefreshPending?: boolean;
@@ -135,7 +134,7 @@ export interface State {
 const empty = (): CoreSnapshot => ({ revision: 0, contexts: [], hiddenConversations: [] });
 let state: State = { activitySummaries: {}, snapshot: empty(), remote: empty(), actions: [], bindings: {}, plugins: emptyCatalogue(), pluginData: {}, pluginRemote: {}, pluginPending: [], visibilityPending: [], online: false, connectionChecked: false, connectionVersion: 0, loaded: false, defaultsReady: false, gateway: { online: false, configured: false }, error: '', pushKey: '', localSubmissions: [], outgoing: [] };
 const listeners = new Set<() => void>();
-let refreshing = false, lastOrder = Date.now(), focusedStatusReads = 0;
+let refreshing = false, lastOrder = Date.now();
 let refreshAgain = false, recoverAfterRefresh = false, refreshRequest: AbortController | undefined;
 let connectionObservation = 0, activityRevision = 0, lastBindingsRefresh = 0, lastBackgroundRefresh = 0;
 const activityRevisions = new Map<string, number>();
@@ -280,42 +279,35 @@ export function syncActivity(): Promise<void> {
 }
 export async function readConversationActivity(contextId: string, signal: AbortSignal, priority = false) {
     return foregroundRead(async () => {
-        focusedStatusReads++;
-        if (state.localSubmissions.some(submission => submission.taskId === contextId)) publish({ checkingStatus: true });
-        try {
-            const { observation, revision, generation } = beginActivityRead();
-            const path = location.hash.slice(1).split('?')[0];
-            const pluginId = state.plugins.entries.find(entry => entry.enabled &&
-                [`/plugins/${entry.manifest.id}`, ...(entry.manifest.routes || [])]
-                    .some(prefix => path === prefix || path.startsWith(prefix + '/')))?.manifest.id;
-            const data = await activityApi(`/contexts/${encodeURIComponent(contextId)}/activity${pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : ''}`, undefined, 'GET', 10000, signal);
-            if (data.contextId !== contextId) throw new Error('The conversation identity changed.');
-            if (signal.aborted || revision < lastBindingsRefresh || revision < (activityRevisions.get(contextId) || 0)) return;
-            acceptConnection(data, observation);
-            if (data.activity && !await acceptActivityDetails(data.activity, generation, true)) return;
-            if (!data.activity && data.actions) { await acceptLegacyActivity(contextId, data.actions); data.actions = []; }
-            if (signal.aborted || revision < lastBindingsRefresh || revision < (activityRevisions.get(contextId) || 0)) return;
-            if (data.context && data.revision > state.remote.revision && data.revision >= (contextObservations.get(contextId)?.revision || 0))
-                contextObservations.set(contextId, { context: data.context, revision: data.revision, settings: data.settings });
-            const projected = applyContextObservations(state.remote, contextObservations.values());
-            const contextChanged = JSON.stringify(projected.contexts.find(context => context.id === contextId)) !== JSON.stringify(state.remote.contexts.find(context => context.id === contextId))
-                || JSON.stringify(projected.sessionSettings) !== JSON.stringify(state.remote.sessionSettings);
-            const actions = mergedActions(data.actions || []), changed = actions.some((action, index) => action !== state.actions[index]);
-            activityRevisions.set(contextId, revision);
-            const bindings = { ...state.bindings }; if (data.binding) bindings[contextId] = data.binding; else delete bindings[contextId];
-            publish({ actions, bindings });
-            if (changed || contextChanged) {
-                await acceptSnapshot(state.remote, await purgeDeletedSavedMessages(actions));
-                for (const action of (data.actions || []) as Action[]) await db.submissions.update(action.id, { confirmed: true });
-                await rebuild();
-            }
-            if (data.plugins && (data.plugins.revision > state.plugins.revision || Object.entries(data.pluginData as Record<string, PluginData>).some(([id, next]) =>
-                !state.pluginRemote[id] || next.generation > state.pluginRemote[id].generation || next.revision > state.pluginRemote[id].revision)))
-                await acceptPlugins(data.plugins, data.pluginData);
-        } finally {
-            focusedStatusReads--;
-            publish({ checkingStatus: !!state.localSubmissions.length && (refreshing || focusedStatusReads > 0) });
+        const { observation, revision, generation } = beginActivityRead();
+        const path = location.hash.slice(1).split('?')[0];
+        const pluginId = state.plugins.entries.find(entry => entry.enabled &&
+            [`/plugins/${entry.manifest.id}`, ...(entry.manifest.routes || [])]
+                .some(prefix => path === prefix || path.startsWith(prefix + '/')))?.manifest.id;
+        const data = await activityApi(`/contexts/${encodeURIComponent(contextId)}/activity${pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : ''}`, undefined, 'GET', 10000, signal);
+        if (data.contextId !== contextId) throw new Error('The conversation identity changed.');
+        if (signal.aborted || revision < lastBindingsRefresh || revision < (activityRevisions.get(contextId) || 0)) return;
+        acceptConnection(data, observation);
+        if (data.activity && !await acceptActivityDetails(data.activity, generation, true)) return;
+        if (!data.activity && data.actions) { await acceptLegacyActivity(contextId, data.actions); data.actions = []; }
+        if (signal.aborted || revision < lastBindingsRefresh || revision < (activityRevisions.get(contextId) || 0)) return;
+        if (data.context && data.revision > state.remote.revision && data.revision >= (contextObservations.get(contextId)?.revision || 0))
+            contextObservations.set(contextId, { context: data.context, revision: data.revision, settings: data.settings });
+        const projected = applyContextObservations(state.remote, contextObservations.values());
+        const contextChanged = JSON.stringify(projected.contexts.find(context => context.id === contextId)) !== JSON.stringify(state.remote.contexts.find(context => context.id === contextId))
+            || JSON.stringify(projected.sessionSettings) !== JSON.stringify(state.remote.sessionSettings);
+        const actions = mergedActions(data.actions || []), changed = actions.some((action, index) => action !== state.actions[index]);
+        activityRevisions.set(contextId, revision);
+        const bindings = { ...state.bindings }; if (data.binding) bindings[contextId] = data.binding; else delete bindings[contextId];
+        publish({ actions, bindings });
+        if (changed || contextChanged) {
+            await acceptSnapshot(state.remote, await purgeDeletedSavedMessages(actions));
+            for (const action of (data.actions || []) as Action[]) await db.submissions.update(action.id, { confirmed: true });
+            await rebuild();
         }
+        if (data.plugins && (data.plugins.revision > state.plugins.revision || Object.entries(data.pluginData as Record<string, PluginData>).some(([id, next]) =>
+            !state.pluginRemote[id] || next.generation > state.pluginRemote[id].generation || next.revision > state.pluginRemote[id].revision)))
+            await acceptPlugins(data.plugins, data.pluginData);
     }, priority);
 }
 export async function acceptNotificationDestination(data: {
@@ -411,7 +403,7 @@ export async function rebuild() {
     // A slower read must not replace a newer snapshot and briefly remove a
     // draft created while its device-storage reads were in flight.
     if (version !== rebuildVersion) return;
-    publish({ snapshot, pluginData, pluginPending, visibilityPending, settingsPending, outgoing, localSubmissions, checkingStatus: !!localSubmissions.length && (refreshing || focusedStatusReads > 0) });
+    publish({ snapshot, pluginData, pluginPending, visibilityPending, settingsPending, outgoing, localSubmissions });
 }
 export async function acceptPlugins(catalogue: PluginCatalogue, data: Record<string, PluginData> = state.pluginRemote) {
     if (catalogue.revision < state.plugins.revision)
@@ -543,7 +535,6 @@ export async function refresh(recover = false, background = false) {
     }
     refreshing = true;
     publish({ stateRefreshPending: true });
-    if (state.localSubmissions.length) publish({ checkingStatus: true });
     const controller = new AbortController(); refreshRequest = controller;
     const { observation, revision: activityAtStart } = beginActivityRead();
     const stopInterrupting = background ? interruptBackgroundRead(() => controller.abort()) : () => {};
@@ -580,7 +571,7 @@ export async function refresh(recover = false, background = false) {
     finally {
         refreshing = false;
         stopInterrupting();
-        publish({ stateRefreshPending: false, checkingStatus: !!state.localSubmissions.length && focusedStatusReads > 0 });
+        publish({ stateRefreshPending: false });
         refreshRequest = undefined;
         if (refreshAgain) { const recovery = recoverAfterRefresh; refreshAgain = false; recoverAfterRefresh = false; void refresh(recovery, true); }
     }
@@ -990,6 +981,19 @@ export async function submit(input: any): Promise<Action> {
         await rebuild();
         throw error;
     }
+}
+export async function checkSubmission(id: string) {
+    const generation = state.activityGeneration;
+    const result = await foregroundRead(async () => {
+        try {
+            return await activityApi(`/actions/${encodeURIComponent(id)}`, undefined, 'GET', 10000);
+        } catch (error) {
+            if (error instanceof ApiError && error.status === 404) return;
+            throw error;
+        }
+    });
+    if (result?.activity) await acceptActivityDetails(result.activity, generation);
+    else if (result?.action) await refresh();
 }
 export async function resolveSubmission(id: string) {
     const local = await db.submissions.get(id);

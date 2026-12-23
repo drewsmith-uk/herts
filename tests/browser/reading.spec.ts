@@ -134,6 +134,53 @@ test('a lost Send acknowledgement is recovered without repeating the conversatio
   const state=await(await request.get('/api/v1/state')).json(); expect(state.snapshot.reading.items.filter((i:any)=>i.url==='https://example.com/lost-reading-receipt')).toHaveLength(1);
 });
 
+test('a shared Reading link remains saved when its send has no receipt', async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const before = await calls(request);
+  const link = 'https://example.com/posts/planning-a-long-distance-rail-trip/2125218189596676500';
+  let submissionId: string | undefined, sends = 0, unavailable = true;
+  await page.route('**/api/v1/actions', async route => {
+    sends++;
+    submissionId = route.request().postDataJSON().id;
+    await route.abort();
+  });
+  await page.route(/\/api\/v1\/actions\/[0-9a-f-]+$/, async route => {
+    if (unavailable && route.request().url().endsWith(`/actions/${submissionId}`))
+      await route.fulfill({ status: 503, json: { error: 'Synthetic service failure' } });
+    else await route.continue();
+  });
+  await page.goto(`/share?title=${encodeURIComponent('Planning a long-distance rail trip')}&url=${encodeURIComponent(link)}`);
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
+  const editor = page.getByRole('textbox', { name: 'Message Hermes', exact: true });
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(editor).toHaveValue(link);
+  await send.click();
+  const recovery = page.locator('.submission-recovery');
+  const options = recovery.getByRole('button', { name: 'Message options', exact: true });
+  const menu = page.getByRole('dialog', { name: 'Message options', exact: true });
+  const check = menu.getByRole('button', { name: 'Check again', exact: true });
+  await expect(recovery.getByRole('status')).toHaveText('Unconfirmed');
+  await options.click();
+  await check.click();
+  await expect(recovery.getByRole('alert')).toHaveText('Could not check this send. Select Check again.');
+  unavailable = false;
+  await options.click();
+  const checked = page.waitForResponse(response => response.url().endsWith(`/actions/${submissionId}`));
+  await check.click();
+  expect((await checked).status()).toBe(404);
+  await expect(recovery.getByRole('alert')).toHaveCount(0);
+  await expect(recovery.getByRole('status')).toHaveText('Unconfirmed');
+  await options.click();
+  await menu.getByRole('button', { name: 'Cancel if not yet received', exact: true }).click();
+  await expect(recovery).toHaveCount(0);
+  await expect(editor).toHaveValue(link);
+  await expect(send).toBeEnabled();
+  expect(sends).toBe(1);
+  expect(await calls(request)).toEqual(before);
+  const state = await (await request.get('/api/v1/state')).json();
+  expect(state.snapshot.reading.items.filter((item: { url: string }) => item.url === link)).toHaveLength(1);
+});
+
 test('concurrent offline bookmarks converge on one item and a read on another device removes its local copy', async ({page,context,browser,request}) => {
   const second = await browser.newContext(); const other=await second.newPage();
   try {

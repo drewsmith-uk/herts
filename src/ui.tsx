@@ -140,7 +140,9 @@ export function DialogFrame({ close, busy = false, dismissOnBackdrop = false, si
   return closePageActions ? createPortal(content, document.body) : content;
 }
 
-export function ActionMenu({ children, label = 'Actions' }: { children: ReactNode; label?: string }) {
+export function ActionMenu({ children, label = 'Actions', title = 'Page actions', icon }: {
+  children: ReactNode | ((close: () => void) => ReactNode); label?: string; title?: string; icon?: ReactNode;
+}) {
   const [open, setOpen] = useState(false), id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useCallback(() => { dialog.current?.close(); setOpen(false); }, []);
@@ -149,9 +151,10 @@ export function ActionMenu({ children, label = 'Actions' }: { children: ReactNod
     else dialog.current?.close();
     return () => { openActionMenus.delete(close); };
   }, [open, close]);
-  return <><Button className="detail-more" aria-haspopup="dialog" aria-expanded={open} aria-controls={id} onClick={() => setOpen(true)}>{label}</Button>
+  const trigger = { 'aria-haspopup': 'dialog' as const, 'aria-expanded': open, 'aria-controls': id, onClick: () => setOpen(true) };
+  return <>{icon ? <IconButton aria-label={label} {...trigger}>{icon}</IconButton> : <Button className="detail-more" {...trigger}>{label}</Button>}
     <dialog ref={dialog} id={id} className="dialog-frame detail-action-menu" aria-labelledby={`${id}-title`} onCancel={event => { event.preventDefault(); event.stopPropagation(); setOpen(false); }} onClick={event => { if (event.target !== event.currentTarget) return; const bounds = event.currentTarget.getBoundingClientRect(); if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) setOpen(false); }}>
-      <DialogHeading id={`${id}-title`} close={close}>Page actions</DialogHeading><ClosePageActions.Provider value={close}>{children}</ClosePageActions.Provider>
+      <DialogHeading id={`${id}-title`} close={close}>{title}</DialogHeading><ClosePageActions.Provider value={close}>{typeof children === 'function' ? children(close) : children}</ClosePageActions.Provider>
     </dialog></>;
 }
 

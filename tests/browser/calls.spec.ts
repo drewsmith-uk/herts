@@ -304,9 +304,11 @@ for (const width of [390, 1280]) test(`call mode retains conversation page actio
   await page.goto('/#/conversation/calls-fixture');
   const actions = () => page.getByRole('button', { name: 'Actions', exact: true });
   const menu = () => page.getByRole('dialog', { name: 'Page actions', exact: true });
+  const rows = () => menu().locator('.action-row');
+  const referenceActions = ['Rename conversation', 'Make a task', 'Call', 'Refresh history', 'Hide conversation'];
+  const callActions = referenceActions.filter(action => action !== 'Call');
   await actions().click();
-  await expect(menu().getByRole('button', { name: 'Rename conversation', exact: true })).toBeVisible();
-  const expected = (await menu().locator('.action-row').allTextContents()).map(text => text.trim()).filter(text => text !== 'Call');
+  await expect(rows()).toHaveText(referenceActions);
   await page.screenshot({ path: `output/calls/actions-reference-${width}.png` });
   await page.keyboard.press('Escape');
   await page.goto(`/#/plugins/calls/${linked.id}`);
@@ -317,8 +319,7 @@ for (const width of [390, 1280]) test(`call mode retains conversation page actio
       await expect(page.getByRole('button', { name: 'Mute', exact: true })).toBeVisible();
     }
     await actions().click();
-    await expect(menu().getByRole('button', { name: 'Rename conversation', exact: true })).toBeVisible();
-    expect((await menu().locator('.action-row').allTextContents()).map(text => text.trim())).toEqual(expected);
+    await expect(rows()).toHaveText(callActions);
     await expect(menu().locator('h1')).toHaveCount(0);
     await page.screenshot({ path: `output/calls/actions-${active ? 'active' : 'ready'}-${width}.png` });
     await menu().getByRole('button', { name: 'Hide conversation', exact: true }).click();
