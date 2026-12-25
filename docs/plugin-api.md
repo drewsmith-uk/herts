@@ -243,3 +243,16 @@ The `RenameAction.save(title, baseTitle)` callback must reject failures and reso
 The editor retains failed changes and prevents dismissal during saving.
 Pass `ConversationPanel.fullTitle` to show the full title inside the scrolling content.
 Use `SettingsGroup` for expandable preference groups.
+
+## Conversation lists and saved articles
+
+The optional server hook `prepareConversationList(contexts)` receives the conversation contexts once per list request.
+Return a function that accepts one conversation and returns the same result as `conversationList`.
+Keep `conversationList` for earlier hosts.
+
+Use `api.keys(prefix)` to read record keys without their values.
+Use `api.onChange(callback, true)` to receive changes to the current plugin only.
+Earlier hosts can send all changes.
+
+Use `pluginLocal(id).articles.summaries()` to read the item ID, version, status and availability of each saved article.
+Use `removeVersion(itemId, version)` on the same table to remove only a matching copy.

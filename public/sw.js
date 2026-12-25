@@ -7,7 +7,18 @@ self.addEventListener('activate',event=>{event.waitUntil((async()=>{await caches
 self.addEventListener('fetch',event=>{
  const url=new URL(event.request.url);if(url.origin!==self.location.origin||event.request.method!=='GET'||url.pathname.startsWith('/api/'))return;
  if(url.pathname==='/THIRD_PARTY_NOTICES.txt'){event.respondWith(caches.open(CACHE).then(c=>c.match(url.pathname)).then(cached=>cached||fetch(event.request)));return;}
- if(event.request.mode==='navigate'){event.respondWith(fetch(event.request).catch(()=>caches.open(CACHE).then(c=>c.match('/index.html')).then(r=>r||Response.error())));return;}
+ if(event.request.mode==='navigate' && ['/', '/index.html', '/share'].includes(url.pathname)){
+  event.respondWith((async()=>{
+   let response;
+   try {
+    response=await fetch(event.request,{signal:AbortSignal.timeout(10000)});
+    if(response.redirected||![502,503,504].includes(response.status))return response;
+   } catch {}
+   const shell=await (await caches.open(CACHE)).match('/index.html');
+   return shell||response||Response.error();
+  })());
+  return;
+ }
  if(url.pathname==='/manifest.webmanifest'){event.respondWith(fetch(event.request).catch(()=>caches.open(CACHE).then(c=>c.match('/manifest.webmanifest')).then(r=>r||Response.error())));return;}
  if(PRECACHE.includes(url.pathname))event.respondWith(caches.match(event.request).then(cached=>cached||fetch(event.request)));
 });
@@ -78,7 +89,7 @@ self.addEventListener('pushsubscriptionchange',event=>{event.waitUntil((async()=
 self.addEventListener('fetch',event=>{
  const url=new URL(event.request.url);
  if(url.origin!==self.location.origin||event.request.method!=='GET'||!url.pathname.startsWith('/_plugins/'))return;
- event.respondWith((async()=>{const cache=await caches.open('herts-plugin-assets-v1');const cached=await cache.match(event.request);if(cached)return cached;const response=await fetch(event.request);if(response.ok)await cache.put(event.request,response.clone());return response;})());
+ event.respondWith((async()=>{const cache=await caches.open('herts-plugin-assets-v1');const cached=await cache.match(event.request);if(cached)return cached;const response=await fetch(event.request);if(response.ok)await cache.put(event.request,response.clone()).catch(()=>{});return response;})());
 });
 
 self.addEventListener('install',event=>event.waitUntil((async()=>{

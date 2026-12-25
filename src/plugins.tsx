@@ -33,6 +33,14 @@ export function getConversationTitle(contextId: string, route: string): string |
             return pluginHook(plugin, () => plugin.definition.conversationTitle?.(contextId, route), undefined);
     }
 }
+async function importPlugin(path: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([import(/* @vite-ignore */ path), new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Plugin loading timed out. Reload to try again.')), 15000);
+        })]);
+    } finally { clearTimeout(timer); }
+}
 export async function loadPlugins() {
     if (loading) {
         reloadRequested = true;
@@ -56,12 +64,12 @@ export async function loadPlugins() {
                     changed();
                 }
             }
-            for (const entry of entries) {
+            await Promise.all(entries.map(async entry => {
                 const id = entry.manifest.id;
                 if (!entry.enabled || !entry.hash || loaded.has(id) || errors.has(`${id}:${entry.hash}:${entry.generation}:${getState().plugins.revision}`))
-                    continue;
+                    return;
                 try {
-                    const definition: ClientPlugin = entry.manifest.client ? (await import(/* @vite-ignore */ `/_plugins/${id}/${entry.hash}/${entry.manifest.client}`)).default() : { routes: [] };
+                    const definition: ClientPlugin = entry.manifest.client ? (await importPlugin(`/_plugins/${id}/${entry.hash}/${entry.manifest.client}`)).default() : { routes: [] };
                     if (!Array.isArray(definition.routes)||definition.routes.some(r=>typeof r.match!=='function'||!r.component))
                         throw new Error('Client entry must return a plugin definition.');
                     if(definition.tab&&(typeof definition.tab.title!=='string'||typeof definition.tab.path!=='string'))throw new Error('Invalid plugin tab.');
@@ -70,7 +78,7 @@ export async function loadPlugins() {
                     const latest = getState().plugins.entries.find(e => e.manifest.id === id);
                     if (!latest?.enabled || latest.hash !== entry.hash || latest.generation !== entry.generation) {
                         reloadRequested = true;
-                        continue;
+                        return;
                     }
                     const p: Loaded = { id, hash: entry.hash, generation: entry.generation, definition };
                     loaded.set(id, p);
@@ -87,7 +95,7 @@ export async function loadPlugins() {
                     errors.set(`${id}:${entry.hash}:${entry.generation}:${getState().plugins.revision}`, message);
                     changed();
                 }
-            }
+            }));
         } while (reloadRequested);
     })().finally(() => { loading = undefined; });
     return loading;

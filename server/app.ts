@@ -10,6 +10,7 @@ import { existsSync, createReadStream } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Conflict, messageText, conversationHidden, hasSavedMessage } from '../shared/core.js';
+import { stateSync, pluginVersion } from './stateSync.js';
 import { Store } from './store.js';
 import { ActivityCursorExpired } from './activity.js';
 import { Gateway, GatewayError } from './gateway.js';
@@ -50,9 +51,12 @@ export async function createApp(config: Config) {
   // A disk cleanup failure must not take away conversation and stop controls.
   // Metadata is removed first; the durable queue retries remaining bytes later.
   await cleanDiscardedUploads().catch(() => {});
-  const gateway = new Gateway(config.hermesBase, config.hermesToken, config.excluded, () => store.contexts().flatMap(c => c.aliases), profile, config.hermesNative);
+  const gateway = new Gateway(config.hermesBase, config.hermesToken, config.excluded, id => store.contextByAlias(id)?.aliases || [], profile, config.hermesNative);
   gateway.persistence = store;
-  gateway.botChats = (owner, id) => store.contexts().some(c => c.botChat && c.profile === owner && c.aliases.includes(id));
+  gateway.botChats = (owner, id) => {
+    const context = store.contextByAlias(id);
+    return !!context?.botChat && context.profile === owner;
+  };
   const plugins = new PluginRegistry(store,gateway,config.pluginsDir || resolve('plugins'),config.dataDir);
   migrateLegacyPlugins(store,plugins.storage);
   store.bindProfiles(profile);
@@ -94,16 +98,22 @@ export async function createApp(config: Config) {
   });
   registerThemes(app);
   const connection = () => ({ gateway: { online: gateway.online, configured: gateway.configured, profile, promptProtocol: gateway.promptProtocol, promptError: gateway.promptError, promptWarning: gateway.promptWarning }, pushKey: notifications.keys.publicKey,
-    activitySync: incrementalSync, activityGeneration: store.activity.generation });
+    activitySync: incrementalSync, activityGeneration: store.activity.generation, activityHead: store.activity.head() });
   const compactActivity = (req: { headers: Record<string, unknown> }) => incrementalSync && req.headers['x-herts-activity-sync'] === '1';
   app.get('/api/v1/connection', async () => connection());
   app.get('/api/v1/diagnostics/archive', async () => ({ enabled: archiveActions, ...store.archive.stats }));
   app.get('/api/v1/diagnostics/recovery', async () => ({ ...actions.recoveryStats,
     pending: store.bindings().filter(([, binding]) => binding.recoveryPending).length,
     notices: (store.db.prepare('SELECT count(*) AS count FROM notices').get() as { count: number }).count }));
-  app.get('/api/v1/state', async req => ({ snapshot: clientSnapshot(store,req),
+  const readState = stateSync(store, plugins);
+  app.get('/api/v1/state', async req => {
+    const token = req.headers['x-herts-state-sync'];
+    if (compactActivity(req) && req.headers['x-herts-plugin-api'] && typeof token === 'string')
+      return { ...readState(token), ...connection() };
+    return { snapshot: clientSnapshot(store,req),
     ...(compactActivity(req) || incrementalSync && (req.query as any).actions === 'none' ? {} : { actions: store.actions() }),
-    bindings: Object.fromEntries(store.bindings()), ...connection(), plugins:plugins.catalogue(), pluginData:plugins.data() }));
+    bindings: Object.fromEntries(store.bindings()), ...connection(), plugins:plugins.catalogue(), pluginData:plugins.data() };
+  });
   app.get('/api/v1/activity-sync', async (req, reply) => {
     if (!incrementalSync) return reply.code(503).send({ error: 'Incremental sync is disabled.' });
     const { cursor, limit } = z.object({ cursor: z.string().max(2048).optional(), limit: z.coerce.number().int().positive().max(200).default(100) }).parse(req.query);
@@ -119,7 +129,8 @@ export async function createApp(config: Config) {
       settings: { defaults: settings.defaults, conversation: settings.conversations[context.id] || null },
       ...((compact && incrementalSync) || compactActivity(req) ? { activity: store.activity.details(context.id, cursor, limit) } : { actions: store.actions(context.id) }),
       binding: store.binding(context.id), ...connection(),
-      ...(pluginId ? { plugins: plugins.catalogue(),
+      ...(pluginId && !(compactActivity(req) && plugins.enabled(pluginId) &&
+        req.headers['x-herts-plugin-version'] === pluginVersion(plugins, pluginId)) ? { plugins: plugins.catalogue(),
         pluginData: plugins.enabled(pluginId) ? { [pluginId]: plugins.storage.data(pluginId) } : {} } : {}) };
   });
 
@@ -184,20 +195,33 @@ export async function createApp(config: Config) {
   });
   app.get('/api/v1/conversations', async req => {
     const { q = '', offset = 0, limit, includeLinked, includeHidden, filters } = z.object({ filters:z.string().max(4000).optional(), q: z.string().max(500).optional(), offset: z.coerce.number().int().nonnegative().optional(), limit: z.coerce.number().int().min(1).max(100000).default(50), includeLinked: z.enum(['true', 'false']).default('false'), includeHidden: z.enum(['true', 'false']).default('false') }).parse(req.query);
-    const conversations = [...await gateway.search(q)];
-    for (const context of store.contexts().filter(c => c.botChat && c.link)) {
-      try {
-        const c = await gateway.conversation(context.link!.storedId);
-        if (!q || `${c.title} ${c.preview} ${context.title}`.toLowerCase().includes(q.toLowerCase())) {
-          const known = { ...c, title: context.title, botChat: true }, index = conversations.findIndex(row => row.key === c.key);
-          if (index < 0) conversations.push(known); else conversations[index] = known;
-        }
-      } catch { /* An unavailable profile must not hide other conversations. */ }
+    const conversations = [...await gateway.search(q, (req.query as any).fresh === '1')];
+    const bots = store.contexts().filter(c => c.botChat && c.link);
+    const matches = new Map<string, typeof conversations[number]>();
+    const queue = [...bots];
+    await Promise.all(Array.from({ length: Math.min(4, bots.length) }, async () => {
+      for (let context; (context = queue.shift());) {
+        try {
+          const c = await gateway.conversation(context.link!.storedId);
+          if (!q || `${c.title} ${c.preview} ${context.title}`.toLowerCase().includes(q.toLowerCase()))
+            matches.set(context.id, { ...c, title: context.title, botChat: true });
+        } catch { /* Keep the available profiles. */ }
+      }
+    }));
+    const byKey = new Map(conversations.map(c => [c.key, c]));
+    for (const bot of bots) {
+      const match = matches.get(bot.id);
+      if (match) byKey.set(match.key, match);
     }
-    conversations.sort((a, b) => b.updatedAt - a.updatedAt); const snapshot = store.coreSnapshot();
+    const ordered = [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    const snapshot = store.coreSnapshot(), decorate = plugins.prepareConversationList(snapshot.contexts);
     const enabledFilters=filters===undefined?legacyConversationFilters(includeLinked):filters.split(',').filter(Boolean);
-    const rows=conversations.map(c=>legacyConversationRow({...plugins.decorateConversation(c),hidden:conversationHidden(c,snapshot.hiddenConversations||[])})).filter(c=>!c.pluginFilters.some((key:string)=>enabledFilters.includes(key))&&(includeHidden==='true'||!c.hidden));
-    return { conversations: rows.slice(offset, offset + limit), hasMore: rows.length > offset + limit, total: rows.length, searchedContentLimit: q ? 100 : undefined };
+    const rows=ordered.map(c=>legacyConversationRow({...decorate(c),hidden:conversationHidden(c,snapshot.hiddenConversations||[])})).filter(c=>!c.pluginFilters.some((key:string)=>enabledFilters.includes(key))&&(includeHidden==='true'||!c.hidden));
+    const page = { conversations: rows.slice(offset, offset + limit), hasMore: rows.length > offset + limit, total: rows.length, searchedContentLimit: q ? 100 : undefined };
+    const token = req.headers['x-herts-list'];
+    if (!token) return page;
+    const version = createHash('sha256').update(JSON.stringify(page)).digest('base64url');
+    return token === version ? { unchanged: true, version } : { ...page, version };
   });
   app.post('/api/v1/conversations/visibility', async req => {
     const key = z.string().min(1).max(300);
@@ -205,7 +229,22 @@ export async function createApp(config: Config) {
     const receipt = store.setConversationVisibility(op);
     return { ...receipt, snapshot: clientSnapshot(store,req) };
   });
-  app.get('/api/v1/conversations/:id/history', async req => { const { id } = req.params as any; const { offset = 0, order } = z.object({ offset: z.coerce.number().int().nonnegative().optional(), order: historyOrder }).parse(req.query); return gateway.history(id, offset, order); });
+  const historyReads = new Map<string, ReturnType<Gateway['history']>>();
+  app.get('/api/v1/conversations/:id/history', async req => {
+    const { id } = req.params as { id: string };
+    const { offset = 0, order } = z.object({ offset: z.coerce.number().int().nonnegative().optional(), order: historyOrder }).parse(req.query);
+    const key = JSON.stringify([id, offset, order]);
+    let read = historyReads.get(key);
+    if (!read) {
+      read = gateway.history(id, offset, order).finally(() => historyReads.delete(key));
+      historyReads.set(key, read);
+    }
+    const page = await read;
+    const token = req.headers['x-herts-history'];
+    if (!token || offset || order !== 'latest') return page;
+    const version = createHash('sha256').update(JSON.stringify([page.profile, page.sessionId, page.hasMore, page.messages])).digest('base64url');
+    return token === version ? { unchanged: true, version } : { ...page, version };
+  });
   app.post('/api/v1/conversations/:id/context', async req => {
     const id = z.string().min(1).max(300).parse((req.params as any).id);
     // Save only the selected conversation's identity. Browsing never resumes a
@@ -341,12 +380,17 @@ export async function createApp(config: Config) {
   const streams = new Set<any>();
   app.get('/api/v1/events', async (req, reply) => {
     reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' }); reply.hijack();
-    reply.raw.write('event: refresh\ndata: {}\n\n'); streams.add(reply.raw);
+    reply.raw.write('event: refresh\ndata: initial\n\n'); streams.add(reply.raw);
     const keepAlive = setInterval(() => reply.raw.write(': keepalive\n\n'), 20_000);
     req.raw.on('close', () => { clearInterval(keepAlive); streams.delete(reply.raw); });
   });
   const emit = () => { for (const stream of streams) if (!stream.destroyed && stream.writableLength < 1024 * 1024) stream.write('event: refresh\ndata: {}\n\n'); };
   store.on('change', emit);
+  gateway.on('event', event => {
+    if (event.type !== 'sessions.changed') return;
+    for (const stream of streams) if (!stream.destroyed && stream.writableLength < 1024 * 1024)
+      stream.write('event: history\ndata: {}\n\n');
+  });
   const dist = resolve(config.staticDir || 'dist');
   if (existsSync(dist)) { await app.register(fastifyStatic, { root: dist, maxAge: 0 }); app.setNotFoundHandler((req, reply) => req.url.startsWith('/api/') ? reply.code(404).send({ error: 'Not found.' }) : reply.sendFile('index.html')); }
   app.addHook('preClose', async () => { for (const s of streams) s.end(); });

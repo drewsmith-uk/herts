@@ -61,11 +61,28 @@ export interface ReadingOp {
     urlCleanup?: UrlCleanup;
 }
 export const emptyReading = (): ReadingState => ({ items: [], unread: { ids: [], version: 0 }, autoDownload: true, urlCleanup: 'off' });
+const associations = new WeakMap<ReadingState, { contexts: ConversationContext[]; links: Map<string, number[]> }>();
 export function conversationReadingItems(conversation: Conversation, state: ReadingState, contexts: ConversationContext[]) {
-    const aliases = new Set([conversation.id, conversation.key, ...conversation.aliases]);
-    const linkedContexts = new Set(contexts.filter(context => context.link &&
-        [context.link.key, context.link.storedId, ...context.aliases].some(id => aliases.has(id))).map(context => context.id));
-    return state.items.filter(item => linkedContexts.has(item.contextId));
+    let index = associations.get(state);
+    if (!index || index.contexts !== contexts) {
+        const byId = new Map(contexts.map(c => [c.id, c]));
+        const links = new Map<string, number[]>();
+        state.items.forEach((item, position) => {
+            const context = byId.get(item.contextId);
+            if (!context?.link) return;
+            for (const id of new Set([context.link.key, context.link.storedId, ...context.aliases])) {
+                const items = links.get(id) || [];
+                items.push(position);
+                links.set(id, items);
+            }
+        });
+        index = { contexts, links };
+        associations.set(state, index);
+    }
+    const positions = new Set<number>();
+    for (const id of [conversation.id, conversation.key, ...conversation.aliases])
+        for (const position of index.links.get(id) || []) positions.add(position);
+    return [...positions].sort((a, b) => a - b).map(position => state.items[position]);
 }
 export function normalizeUrl(raw: string): string {
     let url: URL;

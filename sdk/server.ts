@@ -19,6 +19,7 @@ export interface Transaction {
     get<T>(key: string): T | undefined;
     put(key: string, value: unknown): void;
     delete(key: string): void;
+    keys?(prefix?: string): string[];
     entries<T>(prefix?: string): [
         string,
         T
@@ -58,6 +59,7 @@ export interface ServerServices {
     readonly signal: AbortSignal;
     readonly resumed: boolean;
     get<T>(key: string): T | undefined;
+    keys?(prefix?: string): string[];
     entries<T>(prefix?: string): [
         string,
         T
@@ -66,7 +68,7 @@ export interface ServerServices {
     contexts(): ConversationContext[];
     context(id: string): ConversationContext | undefined;
     resolveConversation(id: string): Promise<ResolvedConversation>;
-    onChange(fn: () => void): () => void;
+    onChange(fn: () => void, ownChangesOnly?: boolean): () => void;
     interval(fn: () => void | Promise<void>, milliseconds: number): () => void;
     files: {
         read(key: string): Promise<Uint8Array | undefined>;
@@ -85,6 +87,7 @@ export interface ServerPlugin {
     queries?: Record<string, (input: any) => unknown | Promise<unknown>>;
     start?(): void | Promise<void>;
     dispose?(): void | Promise<void>;
+    prepareConversationList?(contexts: ConversationContext[]): NonNullable<ServerPlugin['conversationList']>;
     conversationList?(conversation: Conversation): {
         filters?: string[];
         data?: Record<string, unknown>;

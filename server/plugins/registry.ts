@@ -244,11 +244,13 @@ export class PluginRegistry {
             const filePath = (key: string) => join(this.dataDirectory, 'plugin-files', id, String(generation), createHash('sha256').update(key).digest('hex'));
             const services: ServerServices = {
                 hermes: this.hermes, id, generation, signal: controller.signal, resumed: !!entry.paused, web: this.web.forPlugin(controller.signal),
-                get: key => this.storage.get(id, key), entries: prefix => this.storage.entries(id, prefix),
+                get: key => this.storage.get(id, key), entries: prefix => this.storage.entries(id, prefix), keys: prefix => this.storage.keys(id, prefix),
                 transaction: fn => this.storage.transaction(id, generation, guard, fn),
                 contexts: () => this.store.contexts(), context: id => this.store.context(id),
                 resolveConversation: async (key) => { guard(); const c = await this.gateway.conversation(key); guard(); return { link: { profile: c.profile, botChat: c.botChat, key: c.key, storedId: c.id, title: c.title, source: c.source }, aliases: c.aliases }; },
-                onChange: fn => { const safe = () => { if (!controller.signal.aborted)
+                onChange: (fn, ownChangesOnly) => { const safe = (change?: { type: string; id?: string }) => {
+                    if (ownChangesOnly && (change?.type !== 'plugin' || change.id !== id)) return;
+                    if (!controller.signal.aborted)
                     try {
                         fn();
                     }
@@ -435,22 +437,27 @@ export class PluginRegistry {
             throw new PluginError('Unknown plugin query.', 404);
         return query(input);
     }
-    decorateConversation(conversation: import('../../shared/core.js').Conversation) {
-        const filters: string[] = [], extensions: Record<string, unknown> = {};
-        for (const [id, runtime] of this.runtimes) {
+    prepareConversationList(contexts: ReturnType<Store['contexts']>) {
+        const hooks = [...this.runtimes].flatMap(([id, { definition }]) => {
             try {
-                const result = runtime.definition.conversationList?.(conversation);
-                if (result) {
-                    filters.push(...(result.filters || []).map(f => `${id}:${f}`));
-                    if (result.data)
-                        extensions[id] = result.data;
-                }
+                const read = definition.prepareConversationList?.(contexts) || definition.conversationList?.bind(definition);
+                return read ? [{ id, read }] : [];
+            } catch (error) {
+                void this.fail(id, error);
+                return [];
             }
-            catch (e) {
-                void this.fail(id, e);
+        });
+        return (conversation: import('../../shared/core.js').Conversation) => {
+            const filters: string[] = [], extensions: Record<string, unknown> = {};
+            for (const { id, read } of hooks) {
+                try {
+                    const result = read(conversation);
+                    if (result?.filters) filters.push(...result.filters.map(f => `${id}:${f}`));
+                    if (result?.data) extensions[id] = result.data;
+                } catch (error) { void this.fail(id, error); }
             }
-        }
-        return { ...conversation, extensions, pluginFilters: filters };
+            return { ...conversation, extensions, pluginFilters: filters };
+        };
     }
     conversation(id: string) {
         const context = this.store.context(id);

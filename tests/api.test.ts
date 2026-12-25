@@ -340,7 +340,8 @@ describe('private API and upload recovery', () => {
   });
   it('combines hidden and linked filters before pagination and preserves direct history access', async () => {
     const { app, gateway, store } = await fixture();
-    const rows: Conversation[] = Array.from({ length: 60 }, (_, i) => ({ id: `tip-${i}`, key: `root-${i}`, aliases: [`old-${i}`], title: `Hide needle ${i}`, preview: '', source: 'desktop', updatedAt: Date.now() - i }));
+    const now = Date.now();
+    const rows: Conversation[] = Array.from({ length: 60 }, (_, i) => ({ id: `tip-${i}`, key: `root-${i}`, aliases: [`old-${i}`], title: `Hide needle ${i}`, preview: '', source: 'desktop', updatedAt: now - i }));
     gateway.search = async query => rows.filter(c => c.title.includes(query));
     gateway.history = async id => ({ sessionId: id, messages: [{ id: 1, role: 'assistant', content: 'Still available' }], offset: 0, hasMore: false, fetchedAt: Date.now() });
     for (let i = 0; i < 5; i++) store.setConversationVisibility({ id: randomUUID(), key: `old-${i}`, aliases: [], hidden: true, at: Date.now() });
@@ -442,5 +443,120 @@ describe('private API and upload recovery', () => {
     expect((await app.inject({method:'POST',url:'/api/v1/media',headers,payload:{...body,path:'/tmp/report.pdf'}})).statusCode).toBe(200); expect(requests[0]).toContain('session_id=personal');
     expect((await app.inject({method:'POST',url:'/api/v1/audio/speak',headers,payload:{conversationId:'personal',offset:0,index:0,text:'My private question'}})).statusCode).toBe(409);
     expect((await app.inject({method:'POST',url:'/api/v1/audio/speak',headers,payload:{conversationId:'personal',offset:0,index:1,text:'Arbitrary injected speech'}})).statusCode).toBe(409);
+  });
+});
+
+describe('conditional reads', () => {
+  const compact = { 'x-herts-plugin-api': '1', 'x-herts-activity-sync': '1' };
+  it('sends only changed sections and restores a complete state for unknown tokens', async () => {
+    const { app, store, plugins } = await fixture();
+    const read = async (token = '1') => (await app.inject({ url: '/api/v1/state', headers: { ...compact, 'x-herts-state-sync': token } })).json();
+    const first = await read();
+    expect(first.plugins.entries.length).toBeGreaterThan(0);
+    expect(first.snapshot.contexts).toEqual([]);
+    const unchanged = await read(first.stateToken);
+    expect(unchanged.snapshot).toEqual({ revision: first.snapshot.revision });
+    expect(unchanged.pluginData).toEqual({});
+    expect(unchanged.bindings).toBeUndefined();
+    expect(unchanged.plugins).toBeUndefined();
+    plugins.storage.transaction('tasks', 0, () => {}, tx => tx.put('marker', 'visible'));
+    const changed = await read(first.stateToken);
+    expect(Object.keys(changed.pluginData)).toEqual(['tasks']);
+    expect(changed.pluginData.tasks.records.marker).toBe('visible');
+    expect(changed.snapshot.contexts).toBeUndefined();
+    store.saveContext({ id: 'without-revision', title: 'Added', aliases: [], link: null });
+    const context = await read(changed.stateToken);
+    expect(context.snapshot.contexts[0].title).toBe('Added');
+    const reset = await read('unrecognised');
+    expect(reset.baseToken).toBeUndefined();
+    expect(reset.pluginData.reading).toBeDefined();
+    expect(reset.snapshot.contexts).toEqual(context.snapshot.contexts);
+    const legacy = (await app.inject({ url: '/api/v1/state', headers: compact })).json();
+    expect(legacy.pluginData.tasks.records.marker).toBe('visible');
+    expect(legacy.snapshot.contexts).toEqual(context.snapshot.contexts);
+    expect(legacy.stateToken).toBeUndefined();
+  });
+
+  it('shares indexes and paginates after removing linked conversations', async () => {
+    const { app, gateway, store, plugins } = await fixture();
+    const rows = Array.from({ length: 100 }, (_, i) => ({ id: 'c' + i, profile: 'default', source: 'desktop',
+      title: 'Row ' + i, started_at: 1000 - i, _lineage_ids: ['alias-' + i] }));
+    const http = vi.spyOn(gateway, 'http').mockResolvedValue({ sessions: rows, total: rows.length });
+    const id = randomUUID();
+    store.ensureContext({ key: 'alias-0', storedId: 'alias-0', title: 'One', source: 'desktop' }, [], id);
+    plugins.storage.transaction('tasks', 0, () => {}, tx => tx.put('state', { tasks: [{ id, contextId: id }] }));
+    const contexts = vi.spyOn(store, 'contexts');
+    const list = async (filters: string) => (await app.inject({ url: '/api/v1/conversations?limit=50&filters=' + filters })).json();
+    const filtered = await list('tasks:linked');
+    expect(filtered).toMatchObject({ total: 99, hasMore: true });
+    expect(filtered.conversations).toHaveLength(50);
+    expect(filtered.conversations[0].id).toBe('c1');
+    expect(contexts.mock.calls.length).toBeLessThanOrEqual(5);
+    expect((await list('')).conversations[0].linkedTaskId).toBe(id);
+    expect(http).toHaveBeenCalledTimes(1);
+    gateway.metadata = undefined;
+    await list('');
+    expect(http).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks message content, pagination and session identity independently of read time', async () => {
+    const { app, gateway } = await fixture();
+    const page = { sessionId: 'session', offset: 0, messages: [{ role: 'assistant', content: 'First' }], hasMore: false, fetchedAt: 1 };
+    vi.spyOn(gateway, 'history').mockImplementation(async () => page);
+    const read = async (token: string) => (await app.inject({ url: '/api/v1/conversations/session/history?order=latest',
+      headers: { 'x-herts-history': token } })).json();
+    const first = await read('1');
+    expect(first.messages).toHaveLength(1);
+    page.fetchedAt++;
+    expect(await read(first.version)).toEqual({ version: first.version, unchanged: true });
+    page.messages[0].content = 'Second';
+    const second = await read(first.version);
+    expect(second.messages[0].content).toBe('Second');
+    page.hasMore = true;
+    const more = await read(second.version);
+    expect(more.hasMore).toBe(true);
+    page.sessionId = 'replacement';
+    expect((await read(more.version)).sessionId).toBe('replacement');
+  });
+});
+
+describe('background plugin work', () => {
+  it('does not publish an unchanged roster or repeated error', async () => {
+    const { gateway, plugins, store } = await fixture();
+    const rpc = vi.spyOn(gateway, 'rpc').mockResolvedValue({ profiles: [{ name: 'default', display_name: 'Hermes' }], bot_mode_protocol: true });
+    await plugins.activate('bots');
+    const refresh = () => plugins.query('bots', 'roster', {});
+    await refresh();
+    const changes = vi.fn();
+    store.on('change', changes);
+    await refresh();
+    expect(changes).not.toHaveBeenCalled();
+    rpc.mockRejectedValue(new Error('Fixture unavailable'));
+    await expect(refresh()).rejects.toThrow();
+    await expect(refresh()).rejects.toThrow();
+    expect(changes).toHaveBeenCalledTimes(1);
+    rpc.mockResolvedValue({ profiles: [{ name: 'default', display_name: 'Hermes' }], bot_mode_protocol: true });
+    await refresh();
+    expect(changes).toHaveBeenCalledTimes(2);
+    expect(plugins.storage.get('bots', 'error')).toBeUndefined();
+  });
+
+  it('keeps article bodies out of unrelated changes and reading list edits', async () => {
+    const { plugins, store } = await fixture();
+    const id = randomUUID();
+    const get = vi.spyOn(plugins.storage, 'get');
+    const entries = vi.spyOn(plugins.storage, 'entries');
+    plugins.storage.transaction('reading', 0, () => {}, tx => {
+      tx.put('state', { items: [{ id, url: 'https://example.com/', title: 'First', downloadVersion: 1, offline: 'keep', readAt: null }],
+        unread: { ids: [id], version: 1 }, autoDownload: true });
+      tx.put('private:article:' + id, { itemId: id, version: 1, html: 'Content'.repeat(5000) });
+    });
+    store.emit('change', { type: 'gateway', online: true });
+    const operationId = randomUUID();
+    await plugins.command('reading', { id: operationId, generation: 0, command: 'reading',
+      input: { id: operationId, itemId: id, kind: 'title', title: 'Updated', baseTitle: 'First', at: Date.now() } });
+    expect(get.mock.calls.filter(([, key]) => key.startsWith('private:article:'))).toHaveLength(0);
+    expect(entries).not.toHaveBeenCalled();
+    expect(plugins.storage.keys('reading', 'private:article:')).toEqual(['private:article:' + id]);
   });
 });

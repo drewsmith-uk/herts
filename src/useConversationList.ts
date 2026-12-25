@@ -27,12 +27,13 @@ function pageRows(pages: Page[]) {
 }
 
 async function savedConversations(selection: Selection, fallback = false) {
-  const lists = (await db.kv.where('key').startsWith('conversations:').toArray())
-    .filter(row => Array.isArray(row.value?.conversations));
-  const pages = offsets(selection.offset).map(offset => lists.find(row => row.key === cacheKey(selection, offset))?.value as Page | undefined);
+  const keys = offsets(selection.offset).map(offset => cacheKey(selection, offset));
+  const pages = (await db.kv.bulkGet(keys)).map(row => row?.value as Page | undefined);
   const exact = pages.filter((page): page is Page => !!page).map(page => ({ ...page, conversations: page.conversations.filter(isConversation) }));
   // Keep an empty result for the selected query instead of adding rows from other cached lists.
   if (!fallback && exact.length) return pageRows(exact);
+  const lists = (await db.kv.where('key').startsWith('conversations:').toArray())
+    .filter(row => Array.isArray(row.value?.conversations));
   const known = new Set(pageRows(exact).map(c => c.key));
   const all = unique(lists.flatMap(row => row.value.conversations).filter(isConversation));
   const query = selection.query.toLowerCase();
@@ -52,6 +53,8 @@ export function useConversationList({ query, showAll, filterKey, offset }: Selec
   const selection = JSON.stringify([query, showAll]);
   const [retry, setRetry] = useState(0);
   const memoryKey = JSON.stringify([query, showAll, filterKey, offset]);
+  const last = useRef<{ key: string; page: Page; version: string } | undefined>(undefined);
+  const force = useRef(false);
   const previousQuery = useRef(query);
   const [result, setResult] = useState<Result>(() => ({ ...(memory.get(memoryKey) || { selection, rows: [], more: false }), busy: true, cached: false, error: '' }));
   useEffect(() => {
@@ -72,8 +75,15 @@ export function useConversationList({ query, showAll, filterKey, offset }: Selec
       if (alive && !settled) setResult(old => old.rows.length ? old : { ...old, rows, cached: true });
     }).catch(() => { /* Storage is optional; continue loading from the server. */ });
     const timer = setTimeout(() => {
-      void api(`/conversations?q=${encodeURIComponent(query)}&offset=0&limit=${offset + 50}&includeLinked=true&includeHidden=${showAll}&filters=${encodeURIComponent(filterKey)}`, undefined, 'GET', 45000, controller.signal).then(async (value: Page) => {
-        if (alive) await Promise.all(offsets(offset).map(start => db.kv.put({
+      const fresh = force.current; force.current = false;
+      const prior = last.current?.key === memoryKey && !fresh ? last.current : undefined;
+      void api(`/conversations?q=${encodeURIComponent(query)}&offset=0&limit=${offset + 50}&includeLinked=true&includeHidden=${showAll}&filters=${encodeURIComponent(filterKey)}${fresh ? "&fresh=1" : ""}`, undefined, 'GET', 45000, controller.signal, false,
+        { 'X-Herts-List': prior?.version || '1' }).then((response: Page & { version?: string; unchanged?: boolean }) => {
+        if (!alive) return;
+        const value = response.unchanged && prior && prior.version === response.version ? prior.page : response;
+        if (!Array.isArray(value.conversations) || !value.conversations.every(isConversation)) throw new Error('Refresh the conversation list.');
+        last.current = response.version ? { key: memoryKey, page: value, version: response.version } : undefined;
+        if (!response.unchanged) void Promise.all(offsets(offset).map(start => db.kv.put({
           key: cacheKey(current, start),
           value: { conversations: value.conversations.slice(start, start + 50), hasMore: value.conversations.length > start + 50 || value.hasMore, query },
         }).catch(() => {})));
@@ -102,12 +112,14 @@ export function useConversationList({ query, showAll, filterKey, offset }: Selec
     };
     const timer = setInterval(refreshVisible, cached || error ? 8000 : 15000);
     window.addEventListener('focus', refreshVisible);
+    window.addEventListener('herts-history', refreshVisible);
     document.addEventListener('visibilitychange', refreshVisible);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', refreshVisible);
+      window.removeEventListener('herts-history', refreshVisible);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
   }, [busy, cached, error, online]);
-  return { rows: current ? result.rows : [], busy, cached, error, more: current && result.more, refresh: () => setRetry(value => value + 1) };
+  return { rows: current ? result.rows : [], busy, cached, error, more: current && result.more, refresh: () => { force.current = true; setRetry(value => value + 1); } };
 }

@@ -62,3 +62,23 @@ Incremental sync is enabled by default.
 Set `HERTS_INCREMENTAL_SYNC=0` to disable the compact protocol.
 Restart only the Herts app service after changing this setting.
 The setting does not change the database schema or the Hermes backend.
+
+## Conditional reads
+
+The browser sends `X-Herts-State-Sync: 1` with its first compact state request.
+Herts returns a complete state and a `stateToken` for that copy.
+The browser sends this token with the next request.
+If the response includes `baseToken`, keep the omitted sections from the matching copy.
+A missing or expired token causes a complete response.
+A server restart or a plugin catalogue change also causes a complete response.
+
+The browser compares `activityHead` and the server generation with its last completed activity sync.
+It checks pending submissions even when the sequence stays the same.
+A manual connection check requests a complete state.
+
+Use `X-Herts-List` for a conversation list or `X-Herts-History` for its latest history page.
+Send `1` for the first read.
+Keep the returned `version` with that result.
+Use the version for the next read of the same result.
+If Herts returns `unchanged: true`, keep the previous result.
+Older clients continue to receive complete responses.

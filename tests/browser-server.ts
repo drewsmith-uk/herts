@@ -429,4 +429,6 @@ app.addHook('onSend', async (req, reply, payload) => {
 });
 articles.fetchHtml = async url => ({ url, html: `<html><head><title>Fixture article</title></head><body><article><h1>Fixture article</h1>${Array.from({length:8},(_,i)=>`<p>Article paragraph ${i}. ${'A detailed and useful piece of writing for offline reading. '.repeat(12)}</p>`).join('')}</article></body></html>` });
 await app.listen({ host: '127.0.0.1', port: 8790 });
-process.on('SIGTERM', () => { actionReply?.release(); taskLinkRecovery?.release(); for (const reply of notificationReplies.values()) reply.release(); void app.close().then(() => { wss.close(); server.close(); process.exit(0); }); });
+process.on('SIGTERM', () => { actionReply?.release(); taskLinkRecovery?.release(); for (const reply of notificationReplies.values()) reply.release(); void app.close().then(() => { wss.close(); server.close(); process.exit(process.exitCode ?? 0); }); });
+
+export { app, server, rows, store, gateway, plugins };

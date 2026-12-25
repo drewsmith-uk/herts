@@ -11,7 +11,7 @@ export function applyConversationVisibility(hiddenKeys: string[], op: Conversati
 }
 export interface ChatMessage { id?: number | string; role: string; content?: string | unknown[]; text?: string; timestamp?: number; tool_calls?: unknown[]; display_kind?: string; [key: string]: unknown }
 export type HistoryOrder = 'oldest' | 'latest';
-export interface History { profile?: string; order?: HistoryOrder; sessionId: string; messages: ChatMessage[]; offset: number; hasMore: boolean; fetchedAt: number }
+export interface History { version?: string; profile?: string; order?: HistoryOrder; sessionId: string; messages: ChatMessage[]; offset: number; hasMore: boolean; fetchedAt: number }
 export type ActionState = 'preparing' | 'running' | 'awaiting_input' | 'stopping' | 'finished' | 'failed' | 'unknown' | 'ready';
 export interface Approval { request_id: string; command?: string; description?: string; choices?: string[]; [key: string]: unknown }
 export interface RemoteSession {

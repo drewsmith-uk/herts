@@ -27,7 +27,10 @@ test('an older state rebuild cannot remove the draft being edited', async ({ pag
   const editor = page.getByLabel(/^(Message Hermes|Add a task)$/);
   await expect(editor).toBeEditable();
   await expect(page.locator('.save-state')).toContainText('Changes synced');
-  await page.evaluate(() => { (window as any).holdContextRead = true; dispatchEvent(new Event('online')); });
+  await page.evaluate(() => {
+    (window as any).holdContextRead = true;
+    void (window as any).__HERTS_PLUGIN_RUNTIME__.sdk.refresh(true);
+  });
   await expect.poll(() => page.evaluate(() => typeof (window as any).releaseContextRead)).toBe('function');
   try {
     await editor.fill('Typing');

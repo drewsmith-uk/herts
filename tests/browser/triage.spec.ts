@@ -107,14 +107,18 @@ for (const width of [390, 1280]) test(`Undo refreshes the list after a delayed v
     });
     await page.getByRole('button', { name: 'Undo', exact: true }).click();
     await expect.poll(() => held).toBe(true);
-    expect((await (await staleList).json()).conversations.some((row: any) => row.key === id)).toBe(false);
+    const response = await staleList;
+    const data = await response.json();
+    if (data.unchanged) expect(data.version).toBe(response.request().headers()['x-herts-list']);
+    const rows = data.unchanged ? (await (await request.get(response.url())).json()).conversations : data.conversations;
+    expect(rows.some((row: any) => row.key === id)).toBe(false);
     await expect(page.locator('.loading')).toHaveCount(0);
     release();
     await expect(item).toBeVisible();
     const link = item.getByRole('link');
     await link.focus(); await expect(link).toBeFocused();
     await page.screenshot({ path: `test-results/undo-acknowledgement-${width}.png`, fullPage: true });
-  } finally { release(); await page.unroute('**/api/v1/conversations/visibility'); }
+  } finally { release(); await page.unrouteAll({ behavior: 'wait' }); }
 });
 
 test('hidden items survive offline reload, search saved results and sync between devices', async ({ page, context, browser }) => {

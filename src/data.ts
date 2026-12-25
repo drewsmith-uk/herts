@@ -11,6 +11,7 @@ import { migrateDevice, migrateDeviceSpaces } from './legacyDeviceMigration';
 import { discardResetDrafts, stageDraft, pendingDraft, pendingDraftKeys, draftIsCurrent, acknowledgeDraft, type DraftWrite } from './draftJournal';
 import type { ClientPlugin } from './pluginContract';
 import { cleanLocalFiles, flushTranscriptionDiscards, queueTranscriptionDiscard } from './fileRetention';
+import { attachmentSize, storeAttachments } from './attachmentStorage';
 import { foregroundRead, interruptBackgroundRead, waitForForeground } from './foregroundReads';
 import { applyContextObservations, type ContextObservation } from './contextSnapshots';
 export interface LocalFile {
@@ -20,10 +21,11 @@ export interface LocalFile {
     id: string;
     name: string;
     type: string;
-    blob: Blob;
+    blob: Blob | ArrayBuffer;
     hash?: string;
 }
 export interface Draft {
+    version?: string;
     /** Receipt for this exact text/files; editing clears it. Never an instruction to resend. */
     submissionId?: string;
     id: string;
@@ -135,7 +137,16 @@ const empty = (): CoreSnapshot => ({ revision: 0, contexts: [], hiddenConversati
 let state: State = { activitySummaries: {}, snapshot: empty(), remote: empty(), actions: [], bindings: {}, plugins: emptyCatalogue(), pluginData: {}, pluginRemote: {}, pluginPending: [], visibilityPending: [], online: false, connectionChecked: false, connectionVersion: 0, loaded: false, defaultsReady: false, gateway: { online: false, configured: false }, error: '', pushKey: '', localSubmissions: [], outgoing: [] };
 const listeners = new Set<() => void>();
 let refreshing = false, lastOrder = Date.now();
-let refreshAgain = false, recoverAfterRefresh = false, refreshRequest: AbortController | undefined;
+let stateRequest: Promise<void> | undefined, refreshRequest: AbortController | undefined;
+let syncBase: { token: string; snapshot: CoreSnapshot } | undefined;
+let syncedActivity: string | undefined;
+const syncFailures = new Map<string, string>();
+function syncFailure(source: string, message?: string) {
+    if (message) syncFailures.set(source, message);
+    else syncFailures.delete(source);
+    const syncError = syncFailures.values().next().value || '';
+    if (syncError !== (state.syncError || '')) publish({ syncError });
+}
 let connectionObservation = 0, activityRevision = 0, lastBindingsRefresh = 0, lastBackgroundRefresh = 0;
 const activityRevisions = new Map<string, number>();
 const contextObservations = new Map<string, ContextObservation>();
@@ -163,13 +174,19 @@ function scheduleBackgroundRefresh() {
         if (navigator.onLine && !document.hidden) void refresh(false, true);
     }, delay);
 }
-function acceptConnection(data: Pick<State, 'gateway' | 'pushKey' | 'activitySync' | 'activityGeneration'>, observation: number, recover = false) {
+function acceptConnection(data: Pick<State, 'gateway' | 'pushKey' | 'activitySync' | 'activityGeneration'> & { activityHead?: number }, observation: number, recover = false) {
     if (observation !== connectionObservation || !navigator.onLine) return;
     const recovered = recover || !state.online || !state.gateway.online && data.gateway.online;
-    publish({ gateway: data.gateway, pushKey: data.pushKey, activitySync: data.activitySync, activityGeneration: data.activityGeneration, online: true, connectionChecked: true,
+    if (recovered || !state.connectionChecked || !state.online || state.activitySync !== data.activitySync ||
+        state.activityGeneration !== data.activityGeneration || state.pushKey !== data.pushKey ||
+        JSON.stringify(state.gateway) !== JSON.stringify(data.gateway))
+        publish({ gateway: data.gateway, pushKey: data.pushKey, activitySync: data.activitySync, activityGeneration: data.activityGeneration, online: true, connectionChecked: true,
         connectionVersion: state.connectionVersion + (recovered ? 1 : 0) });
     if (recovered) void sync();
-    if (data.activitySync) void syncActivity();
+    const marker = data.activityHead === undefined ? undefined : `${data.activityGeneration}:${data.activityHead}`;
+    if (!data.activitySync) syncedActivity = undefined;
+    else if (!marker || recovered || syncedActivity !== marker || state.localSubmissions.length || syncFailures.has('activity'))
+        void syncActivity(marker);
 }
 let connectionRequest: AbortController | undefined;
 export async function refreshConnection(recover = false) {
@@ -204,12 +221,16 @@ async function acceptLegacyActivity(contextId: string, actions: Action[]) {
     await rebuild();
 }
 export async function acceptActivityDetails(details: ActivityDetails, generation = state.activityGeneration, includeCursor: boolean | 'page' = false) {
+    const version = `${details.generation}:${details.summary.version}`, contextId = details.summary.contextId;
+    if (includeCursor === true && detailVersions.get(contextId) === version &&
+        state.activitySummaries[contextId]?.version === details.summary.version &&
+        details.actions.every(next => state.actions.some(current => current.id === next.id && current.updatedAt === next.updatedAt)) &&
+        !state.localSubmissions.some(s => s.taskId === contextId)) return true;
     if (includeCursor) await activityCache.touch(details.summary.contextId);
     if (!await activityCache.details(details, generation)) return false;
     for (const action of details.actions) await db.submissions.update(action.id, { confirmed: true });
     if (details.actions.some(action => action.savedMessageDeletedAt)) await purgeDeletedSavedMessages(details.actions);
     const cached = await activityCache.read();
-    const version = `${details.generation}:${details.summary.version}`, contextId = details.summary.contextId;
     const updateCursor = includeCursor && (includeCursor === 'page' || detailVersions.get(contextId) !== version);
     if (includeCursor) detailVersions.set(contextId, version);
     publish({ actions: cached.actions, activitySummaries: cached.summaries,
@@ -233,7 +254,7 @@ export async function loadMoreActivity(contextId: string, signal?: AbortSignal) 
     });
 }
 let activitySyncRequest: Promise<void> | undefined;
-export function syncActivity(): Promise<void> {
+export function syncActivity(marker?: string): Promise<void> {
     if (activitySyncRequest) return activitySyncRequest;
     activitySyncRequest = (async () => {
         const changed = new Set<string>(); let rebase = false;
@@ -252,7 +273,7 @@ export function syncActivity(): Promise<void> {
             } catch (error) {
                 if (controller.signal.aborted) continue;
                 if (error instanceof ApiError && error.status === 409 && error.data?.rebase) { await activityCache.reset(position); continue; }
-                publish({ syncError: 'Activity could not be updated. Select Sync now in Settings.' });
+                syncFailure('activity', 'Activity could not be updated. Select Sync now in Settings.');
                 return;
             } finally { stop(); }
         }
@@ -274,7 +295,11 @@ export function syncActivity(): Promise<void> {
                 } finally { stop(); }
             }
         }));
-    })().catch(() => { publish({ syncError: 'Activity could not be saved. Reload to try again.' }); }).finally(() => { activitySyncRequest = undefined; });
+        if (state.online && state.activitySync) {
+            syncedActivity = marker;
+            syncFailure('activity');
+        }
+    })().catch(() => { syncFailure('activity', 'Activity could not be saved. Reload to try again.'); }).finally(() => { activitySyncRequest = undefined; });
     return activitySyncRequest;
 }
 export async function readConversationActivity(contextId: string, signal: AbortSignal, priority = false) {
@@ -284,7 +309,9 @@ export async function readConversationActivity(contextId: string, signal: AbortS
         const pluginId = state.plugins.entries.find(entry => entry.enabled &&
             [`/plugins/${entry.manifest.id}`, ...(entry.manifest.routes || [])]
                 .some(prefix => path === prefix || path.startsWith(prefix + '/')))?.manifest.id;
-        const data = await activityApi(`/contexts/${encodeURIComponent(contextId)}/activity${pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : ''}`, undefined, 'GET', 10000, signal);
+        const plugin = pluginId && state.pluginRemote[pluginId];
+        const data = await api(`/contexts/${encodeURIComponent(contextId)}/activity${pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : ''}`, undefined, 'GET', 10000, signal, true,
+            plugin ? { 'X-Herts-Plugin-Version': `${plugin.generation}.${plugin.revision}.${plugin.schemaVersion}` } : {});
         if (data.contextId !== contextId) throw new Error('The conversation identity changed.');
         if (signal.aborted || revision < lastBindingsRefresh || revision < (activityRevisions.get(contextId) || 0)) return;
         acceptConnection(data, observation);
@@ -299,7 +326,7 @@ export async function readConversationActivity(contextId: string, signal: AbortS
         const actions = mergedActions(data.actions || []), changed = actions.some((action, index) => action !== state.actions[index]);
         activityRevisions.set(contextId, revision);
         const bindings = { ...state.bindings }; if (data.binding) bindings[contextId] = data.binding; else delete bindings[contextId];
-        publish({ actions, bindings });
+        if (changed || JSON.stringify(data.binding) !== JSON.stringify(state.bindings[contextId])) publish({ actions, bindings });
         if (changed || contextChanged) {
             await acceptSnapshot(state.remote, await purgeDeletedSavedMessages(actions));
             for (const action of (data.actions || []) as Action[]) await db.submissions.update(action.id, { confirmed: true });
@@ -350,11 +377,11 @@ export class ApiError extends Error {
 export function activityApi(path: string, body?: unknown, method?: string, timeout?: number, signal?: AbortSignal) {
     return api(path, body, method, timeout, signal, true);
 }
-export async function api(path: string, body?: unknown, method?: string, timeout = 190000, signal?: AbortSignal, compact = false): Promise<any> {
+export async function api(path: string, body?: unknown, method?: string, timeout = 190000, signal?: AbortSignal, compact = false, headers: Record<string, string> = {}): Promise<any> {
     let r: Response;
     const requestSignal = AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
     try {
-        r = await fetch(`/api/v1${path}`, { method: method || (body === undefined ? 'GET' : 'POST'), headers: { 'X-Herts-Plugin-API': '1', ...(compact ? { 'X-Herts-Activity-Sync': '1' } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'X-Herts-Request': '1' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: requestSignal, cache: 'no-store' });
+        r = await fetch(`/api/v1${path}`, { method: method || (body === undefined ? 'GET' : 'POST'), headers: { ...headers, 'X-Herts-Plugin-API': '1', ...(compact ? { 'X-Herts-Activity-Sync': '1' } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'X-Herts-Request': '1' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: requestSignal, cache: 'no-store' });
     }
     catch {
         throw new ApiError('Connection lost. Your saved work is still on this device.', 0, null);
@@ -386,10 +413,15 @@ export async function rebuild() {
         if (op.contextId) snapshot.sessionSettings.conversations[op.contextId] = record;
         else snapshot.sessionSettings.defaults = record;
     }
-    const pluginData = structuredClone(state.pluginRemote);
+    const pluginData = { ...state.pluginRemote };
+    for (const id of new Set(pluginPending.map(p => p.pluginId)))
+        if (pluginData[id]) pluginData[id] = structuredClone(pluginData[id]);
     for (const p of visibilityPending)
         snapshot = { ...snapshot, hiddenConversations: applyConversationVisibility(snapshot.hiddenConversations || [], p.op) };
-    snapshot.contexts = [...(snapshot.contexts || []), ...localContexts.filter(c => !snapshot.contexts?.some(remote => remote.id === c.id))];
+    if (localContexts.length) {
+        const ids = new Set(snapshot.contexts.map(context => context.id));
+        snapshot.contexts = [...snapshot.contexts, ...localContexts.filter(c => !ids.has(c.id))];
+    }
     for (const p of pluginPending) {
         const data = pluginData[p.pluginId], reduce = definitions.get(p.pluginId)?.reduce;
         if (data && data.generation === p.operation.generation && reduce)
@@ -453,7 +485,8 @@ export async function acceptPlugins(catalogue: PluginCatalogue, data: Record<str
                     if (f.owner?.startsWith(entry.manifest.id + ':') && Number(f.owner.split(':')[1]) < entry.generation && !referenced.has(f.id))
                         await db.files.delete(f.id);
             }
-            await db.kv.put({ key: `plugin-generation:${entry.manifest.id}`, value: entry.generation });
+            if (entry.generation > prior)
+                await db.kv.put({ key: `plugin-generation:${entry.manifest.id}`, value: entry.generation });
         }
         const next = { ...state.pluginRemote };
         for (const [id, value] of Object.entries(data)) {
@@ -478,7 +511,7 @@ export async function initialise() {
         const activity = await activityCache.read(), position = await activityCache.position();
         publish({ actions: activity.actions, activitySummaries: activity.summaries, activityGeneration: position.generation });
         liveQuery(() => activityCache.read()).subscribe({ next: value => publish({ actions: value.actions, activitySummaries: value.summaries }),
-            error: () => publish({ syncError: 'Saved activity could not be loaded. Reload to try again.' }) });
+            error: () => syncFailure('cache', 'Saved activity could not be loaded. Reload to try again.') });
         if (saved && saved.snapshot.revision >= state.remote.revision)
             publish({ remote: { ...empty(), ...saved.snapshot } });
         if (plugins)
@@ -514,12 +547,29 @@ export async function initialise() {
         document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible')
             recover(); });
         const events = new EventSource('/api/v1/events');
-        events.addEventListener('open', recover);
+        let historyTimer: ReturnType<typeof setTimeout> | undefined;
+        events.addEventListener('history', () => {
+            if (document.hidden || historyTimer) return;
+            historyTimer = setTimeout(() => {
+                historyTimer = undefined;
+                window.dispatchEvent(new Event('herts-history'));
+            }, 150);
+        });
+        let opened = false;
+        events.addEventListener('open', () => {
+            if (opened) recover();
+            // After an offline reload, the first state read can miss changes before the event stream opens.
+            else if (refreshing || lastBackgroundRefresh || syncFailures.has('state')) scheduleBackgroundRefresh();
+            opened = true;
+        });
         let timer: ReturnType<typeof setTimeout> | undefined;
-        events.addEventListener('refresh', () => { if (timer)
+        events.addEventListener('refresh', event => { if (event.data === 'initial' || document.hidden || timer)
             return; timer = setTimeout(() => { timer = undefined; window.dispatchEvent(new Event('herts-activity')); void refreshConnection(); scheduleBackgroundRefresh(); }, 150); });
         setInterval(() => { if (navigator.onLine && document.visibilityState === 'visible')
-            { void refreshConnection(); scheduleBackgroundRefresh(); } }, 8000);
+            {
+                void refreshConnection();
+                if (!refreshing && Date.now() - lastBackgroundRefresh >= 30000) scheduleBackgroundRefresh();
+            } }, 8000);
     }
     catch {
         publish({ loaded: true, defaultsReady: true, error: 'Device storage is unavailable. Changes cannot be safely saved. Check browser storage settings.' });
@@ -527,19 +577,40 @@ export async function initialise() {
 }
 export async function refresh(recover = false, background = false) {
     if (background) await waitForForeground();
-    if (refreshing) {
-        refreshAgain = true; recoverAfterRefresh ||= recover;
-        // Only abandon the read-only status request, never a submitted action.
+    if (stateRequest) {
+        if (background) {
+            scheduleBackgroundRefresh();
+            return stateRequest;
+        }
         if (recover) refreshRequest?.abort();
-        return;
+        await stateRequest;
+        if (stateRequest) return stateRequest;
     }
+    const request = readState(recover, background);
+    stateRequest = request;
+    try { await request; }
+    finally { if (stateRequest === request) stateRequest = undefined; }
+    if (recover && !background) await Promise.all([sync(), activitySyncRequest]);
+}
+async function readState(recover: boolean, background: boolean) {
     refreshing = true;
     publish({ stateRefreshPending: true });
     const controller = new AbortController(); refreshRequest = controller;
     const { observation, revision: activityAtStart } = beginActivityRead();
     const stopInterrupting = background ? interruptBackgroundRead(() => controller.abort()) : () => {};
     try {
-        const data = await activityApi('/state', undefined, 'GET', 10000, controller.signal);
+        const base = recover ? undefined : syncBase;
+        const data = await api('/state', undefined, 'GET', 30000, controller.signal, true, { 'X-Herts-State-Sync': base?.token || '1' });
+        if (controller.signal.aborted) return;
+        if (data.baseToken && (!base || base.token !== data.baseToken)) {
+            syncBase = undefined;
+            throw new Error('Refresh the saved state.');
+        }
+        const snapshot = data.baseToken ? { ...base!.snapshot, ...data.snapshot } : data.snapshot;
+        if (!Array.isArray(snapshot.contexts) || !Array.isArray(snapshot.hiddenConversations)) {
+            syncBase = undefined;
+            throw new Error('Incomplete state.');
+        }
         stopInterrupting();
         refreshRequest = undefined;
         acceptConnection(data, observation, recover);
@@ -547,8 +618,17 @@ export async function refresh(recover = false, background = false) {
             data.actions = await purgeDeletedSavedMessages(mergedActions(data.actions));
             if (activityCacheReady && !data.activitySync) { await activityCache.legacy(data.actions); data.actions = (await activityCache.read()).actions; }
         }
-        await acceptSnapshot(data.snapshot, data.actions || state.actions);
-        await acceptPlugins(data.plugins, data.pluginData);
+        const changed = !data.baseToken || data.stateToken !== data.baseToken;
+        if (!changed && state.defaultsReady && !state.error) {
+            lastBackgroundRefresh = Date.now();
+            syncFailure('state');
+            if (state.pluginPending.length || state.visibilityPending.length || state.settingsPending?.length) void sync();
+            return;
+        }
+        if (changed) await acceptSnapshot(snapshot, data.actions || state.actions);
+        if (data.plugins) await acceptPlugins(data.plugins, data.pluginData);
+        syncBase = data.stateToken && !state.lifecycleNotice ? { token: data.stateToken, snapshot } : undefined;
+        data.bindings ||= { ...state.bindings };
         for (const [id, revision] of activityRevisions) if (revision > activityAtStart) {
             if (state.bindings[id]) data.bindings[id] = state.bindings[id]; else delete data.bindings[id];
         }
@@ -559,12 +639,14 @@ export async function refresh(recover = false, background = false) {
         for (const s of await db.submissions.toArray())
             if (data.actions?.some((a: Action) => a.id === s.id))
                 await db.submissions.update(s.id, { confirmed: true });
-        await rebuild();
+        if (changed && (!data.plugins || data.actions)) await rebuild();
+        syncFailure('state');
         void sync();
     }
     catch (e) {
         if (!controller.signal.aborted) {
-            publish({ defaultsReady: true, syncError: 'Updates could not be loaded. Select Sync now in Settings.' });
+            publish({ defaultsReady: true });
+            syncFailure('state', 'Updates could not be loaded. Select Sync now in Settings.');
             void refreshConnection();
         } else if (background) scheduleBackgroundRefresh();
     }
@@ -573,7 +655,6 @@ export async function refresh(recover = false, background = false) {
         stopInterrupting();
         publish({ stateRefreshPending: false });
         refreshRequest = undefined;
-        if (refreshAgain) { const recovery = recoverAfterRefresh; refreshAgain = false; recoverAfterRefresh = false; void refresh(recovery, true); }
     }
 }
 /** Erase saved copies on reconnect too, while keeping independent drafts and history. */
@@ -627,10 +708,10 @@ export async function mutatePlugin(pluginId: string, command: string, input: any
 let activeSyncRequests = 0;
 async function syncRequest(path: string, input: unknown, timeout?: number) {
     activeSyncRequests++;
-    publish({ syncActive: true, syncError: '' });
+    publish({ syncActive: true });
     try { return await api(path, input, undefined, timeout); }
     catch (error) {
-        publish({ syncError: error instanceof Error ? error.message : 'Synchronization failed. Try again.' });
+        syncFailure('write', error instanceof Error ? error.message : 'Synchronization failed. Try again.');
         throw error;
     }
     finally { activeSyncRequests--; publish({ syncActive: activeSyncRequests > 0 }); }
@@ -703,7 +784,7 @@ async function syncNow() {
             }
         }
     await syncSessionSettings();
-    if (state.online && !state.pluginPending.length && !state.visibilityPending.length && !state.settingsPending?.length) publish({ syncError: '' });
+    if (state.online && !state.pluginPending.length && !state.visibilityPending.length && !state.settingsPending?.length) syncFailure('write');
 }
 const settingsWrites = new Map<string, Promise<void>>();
 async function syncSettingsKey(key: string): Promise<void> {
@@ -797,6 +878,19 @@ export async function saveConversationDraft(draft: Draft) {
     await assertDraftAvailable(draft.id);
     await commitConversationDraft(key, write);
 }
+// A receipt can arrive after another tab saved a draft with identical text.
+export async function replaceDraftVersion(expected: Draft, next: Draft) {
+    return db.transaction('rw', db.kv, db.drafts, async () => {
+        const saved = await db.drafts.get(expected.id);
+        if (!saved || saved.version !== expected.version || saved.submissionId !== expected.submissionId ||
+            saved.text !== expected.text || JSON.stringify(saved.files) !== JSON.stringify(expected.files)) return false;
+        const owner = (await db.kv.get(`entry-owner:${expected.id}`))?.value;
+        if (owner && ((await db.kv.get(`plugin-generation:${owner.id}`))?.value ?? 0) !== owner.generation) return false;
+        if (pendingDraft(`core:draft:${expected.id}`)) return false;
+        await db.drafts.put(next);
+        return true;
+    });
+}
 export async function deleteConversationDraft(id: string) {
     let removedFiles: string[] = [];
     await db.transaction('rw', [db.kv, db.drafts, db.files, db.recordings, db.submissions, db.pluginPending, db.activityCache], async () => {
@@ -875,21 +969,26 @@ export async function addFile(file: File | Blob, name: string, owner?: string): 
     if (!file.size)
         throw new Error('The file is empty.');
     const id = crypto.randomUUID();
-    await db.transaction('rw', db.files, db.kv, async () => { if (owner) {
-        const [pluginId, generation] = owner.split(':');
-        if (((await db.kv.get(`plugin-generation:${pluginId}`))?.value ?? 0) !== Number(generation))
-            throw new Error('Plugin data was reset.');
-    } await db.files.add({ id, name, type: file.type || 'application/octet-stream', blob: file, ...(owner ? { owner } : {}) }); });
+    const record = { id, name, type: file.type || 'application/octet-stream', blob: file, ...(owner ? { owner } : {}) };
+    await storeAttachments([record], ([row]) => db.transaction('rw', db.files, db.kv, async () => {
+        if (owner) {
+            const [pluginId, generation] = owner.split(':');
+            if (((await db.kv.get(`plugin-generation:${pluginId}`))?.value ?? 0) !== Number(generation))
+                throw new Error('Plugin data was reset.');
+        }
+        await db.files.add(row);
+    }));
     return id;
 }
 export async function uploadFile(id: string, progress?: (n: number) => void) {
     const f = await db.files.get(id);
     if (!f)
         throw new Error('The saved attachment is unavailable.');
-    const hash = f.hash || [...new Uint8Array(await crypto.subtle.digest('SHA-256', await f.blob.arrayBuffer()))].map(n => n.toString(16).padStart(2, '0')).join('');
+    const size = attachmentSize(f.blob);
+    const hash = f.hash || [...new Uint8Array(await crypto.subtle.digest('SHA-256', f.blob instanceof Blob ? await f.blob.arrayBuffer() : f.blob))].map(n => n.toString(16).padStart(2, '0')).join('');
     if (!f.hash)
         await db.files.update(id, { hash });
-    let r = await api('/uploads', { id, name: f.name, type: f.type, size: f.blob.size, hash, ...(f.owner ? { owner: f.owner } : {}) });
+    let r = await api('/uploads', { id, name: f.name, type: f.type, size, hash, ...(f.owner ? { owner: f.owner } : {}) });
     while (!r.complete) {
         const offset = r.offset;
         const chunk = f.blob.slice(offset, offset + 1024 * 1024);
@@ -897,7 +996,7 @@ export async function uploadFile(id: string, progress?: (n: number) => void) {
         r = await response.json();
         if (!response.ok)
             throw new Error(r.error || 'Upload interrupted. The attachment is saved.');
-        progress?.(Math.round(r.offset / f.blob.size * 100));
+        progress?.(Math.round(r.offset / size * 100));
     }
 }
 async function prepareSubmission(input: any) {
@@ -1005,10 +1104,13 @@ export async function resolveSubmission(id: string) {
     await refresh();
     await rebuild();
 }
-export async function cacheRead<T = any>(key: string, fetcher: () => Promise<unknown>, read: (value: unknown) => T = value => value as T): Promise<{ value: T; cached: boolean; error?: unknown }> {
+export async function cacheRead<T = any>(key: string, fetcher: () => Promise<unknown>, read: (value: unknown) => T = value => value as T, previous?: T): Promise<{ value: T; cached: boolean; error?: unknown; storageError?: unknown }> {
     try {
         const value = read(await fetcher());
-        await db.kv.put({ key, value });
+        if (value !== previous) {
+            try { await db.kv.put({ key, value }); }
+            catch (storageError) { return { value, cached: false, storageError }; }
+        }
         return { value, cached: false };
     }
     catch (error) {

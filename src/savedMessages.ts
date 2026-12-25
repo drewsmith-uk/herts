@@ -1,4 +1,5 @@
 import { hasSavedMessage, type Action, type Upload } from '../shared/core';
+import { storeAttachments } from './attachmentStorage';
 import { api, activityApi, db, getState, publish, acceptActivityDetails, acceptSnapshot, purgeDeletedSavedMessages, rebuild, saveConversationDraft, type Draft, type LocalFile } from './data';
 
 export async function copySavedMessage(action: Action, fallback: Draft): Promise<Draft> {
@@ -15,7 +16,7 @@ export async function copySavedMessage(action: Action, fallback: Draft): Promise
     if (blob.size !== upload.size || hash !== upload.hash) throw new Error(`Could not verify ${upload.name}. Try copying the message again.`);
     files.push({ id, name: upload.name, type: upload.type, blob, hash, ...(upload.owner ? { owner: upload.owner } : {}) });
   }
-  return db.transaction('rw', db.kv, db.drafts, db.files, db.activityCache, async () => {
+  return storeAttachments(files, rows => db.transaction('rw', db.kv, db.drafts, db.files, db.activityCache, async () => {
     const cached = (await db.kv.get('state'))?.value?.actions?.find((a: Action) => a.id === action.id) as Action | undefined;
     const current = getState().actions.find(a => a.id === action.id);
     const deleted = (await db.activityCache.get(`retired:${action.id}`))?.value?.deletedAt;
@@ -30,10 +31,10 @@ export async function copySavedMessage(action: Action, fallback: Draft): Promise
     if (next.files.length > 20) throw new Error('The combined draft has more than 20 attachments. Remove some from the input before copying this message.');
     for (const id of action.uploadIds)
       if (!files.some(file => file.id === id) && !await db.files.get(id)) throw new Error('A saved attachment is no longer on this device. Try copying the message again.');
-    await db.files.bulkPut(files);
+    await db.files.bulkPut(rows);
     await saveConversationDraft(next);
     return next;
-  });
+  }));
 }
 
 export async function deleteSavedMessage(id: string) {

@@ -20,16 +20,50 @@ export function pluginLocal(id: string, generation = getState().plugins.entries.
         let pending;
         while ((pending = pendingDraft(key))) await commitDraft(key, pending);
     }
+    const summary = (article: any) => ({ itemId: article.itemId, version: article.version, available: !!article.html, status: article.status });
+    const indexKey = (key: string) => `${prefix}article-index:${key}`;
     const table = (kind: string) => ({
         async get(key: string) { const storageKey = `${prefix}${kind}:${key}`; if (kind === 'draft') await recoverDraft(storageKey); const row = await db.pluginLocal.get(storageKey); return kind === 'kv' ? (row ? { key, value: row.value } : undefined) : row?.value; },
         async put(value: any) { guard(); const key = kind === 'kv' ? value.key : value.id || value.itemId;
             if (kind === 'draft') { const storageKey = `${prefix}${kind}:${key}`; await commitDraft(storageKey, stageDraft(storageKey, value)); return key; }
             await db.transaction('rw', db.pluginLocal, db.kv, async () => { if (((await db.kv.get(`plugin-generation:${id}`))?.value ?? 0) !== generation)
-            throw new Error('This plugin was reset. Old edits cannot be restored.'); await db.pluginLocal.put({ key: `${prefix}${kind}:${key}`, value: kind === 'kv' ? value.value : value }); }); return key; },
-        async delete(key: string) { guard(); const storageKey = `${prefix}${kind}:${key}`; if (kind === 'draft') await commitDraft(storageKey, stageDraft(storageKey, null)); else await db.pluginLocal.delete(storageKey); },
+            throw new Error('This plugin was reset. Old edits cannot be restored.'); await db.pluginLocal.put({ key: `${prefix}${kind}:${key}`, value: kind === 'kv' ? value.value : value });
+                if (kind === 'article') await db.pluginLocal.put({ key: indexKey(key), value: summary(value) });
+            }); return key; },
+        async delete(key: string) { guard(); const storageKey = `${prefix}${kind}:${key}`; if (kind === 'draft') await commitDraft(storageKey, stageDraft(storageKey, null)); else if (kind === 'article') await db.pluginLocal.bulkDelete([storageKey, indexKey(key)]);
+            else await db.pluginLocal.delete(storageKey); },
         async toArray() { if (kind === 'draft') for (const key of pendingDraftKeys(`${prefix}${kind}:`)) await recoverDraft(key); const rows = await db.pluginLocal.where('key').startsWith(`${prefix}${kind}:`).toArray(); return rows.map(r => kind === 'kv' ? { key: r.key.slice(`${prefix}${kind}:`.length), value: r.value } : r.value); },
     });
-    return { kv: table('kv'), drafts: table('draft'), articles: table('article'),
+    return { kv: table('kv'), drafts: table('draft'), articles: {
+            ...table('article'),
+            async summaries() {
+                guard();
+                return db.transaction('rw', db.pluginLocal, async () => {
+                    const start = `${prefix}article:`;
+                    const keys = await db.pluginLocal.where('key').startsWith(start).primaryKeys();
+                    const ids = keys.map(key => key.slice(start.length));
+                    const rows = await db.pluginLocal.bulkGet(ids.map(indexKey));
+                    // Read each legacy article once to create its index entry.
+                    for (const [i, id] of ids.entries()) if (!rows[i]) {
+                        const article = await db.pluginLocal.get(keys[i]);
+                        if (article) {
+                            const row = { key: indexKey(id), value: summary(article.value) };
+                            await db.pluginLocal.put(row);
+                            rows[i] = row;
+                        }
+                    }
+                    return rows.flatMap(row => row ? [row.value] : []);
+                });
+            },
+            async removeVersion(key: string, version: number) {
+                guard();
+                await db.transaction('rw', db.pluginLocal, async () => {
+                    const row = await db.pluginLocal.get(indexKey(key));
+                    if (row?.value.version === version)
+                        await db.pluginLocal.bulkDelete([`${prefix}article:${key}`, indexKey(key)]);
+                });
+            },
+        },
         watchDrafts(next:(rows:any[])=>void,error:(error:unknown)=>void){
             // Observe the Dexie read directly. Recovery writes must finish outside
             // the live query's read-only observation scope.

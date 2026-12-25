@@ -26,6 +26,10 @@ export class PluginStorage {
         const rows = this.store.db.prepare("SELECT key,data FROM plugin_records WHERE plugin_id=? AND substr(key,1,8)!='private:' ORDER BY rowid").all(id) as any[];
         return { ...this.metadata(id), records: Object.fromEntries(rows.map(row => [row.key, JSON.parse(row.data)])) };
     }
+    keys(id: string, prefix = ''): string[] {
+        return (this.store.db.prepare('SELECT key FROM plugin_records WHERE plugin_id=? ORDER BY rowid').pluck().all(id) as string[])
+            .filter(key => key.startsWith(prefix));
+    }
     entries<T = unknown>(id: string, prefix = ''): [
         string,
         T
@@ -65,7 +69,7 @@ export class PluginStorage {
         const key = (value: string) => { if (!value || value.length > 2048)
             throw new PluginError('Invalid storage key.', 400); return value; };
         return {
-            get: <T>(k: string) => this.get<T>(id, k), entries: <T>(prefix?: string) => this.entries<T>(id, prefix),
+            get: <T>(k: string) => this.get<T>(id, k), entries: <T>(prefix?: string) => this.entries<T>(id, prefix), keys: prefix => this.keys(id, prefix),
             put: (k, value) => { this.store.db.prepare('INSERT INTO plugin_records VALUES (?,?,?) ON CONFLICT(plugin_id,key) DO UPDATE SET data=excluded.data').run(id, key(k), JSON.stringify(value)); },
             delete: k => { this.store.db.prepare('DELETE FROM plugin_records WHERE plugin_id=? AND key=?').run(id, key(k)); },
             contexts: () => this.store.contexts(), context: key => this.store.context(key),

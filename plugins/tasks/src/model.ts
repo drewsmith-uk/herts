@@ -65,6 +65,26 @@ export interface TaskOp {
     baseSnoozeId?: string | null;
     restoreCompletedAt?: number;
 }
+const associations = new WeakMap<Task[], { contexts: ConversationContext[]; links: Map<string, number> }>();
+export function taskMatcher(tasks: Task[], contexts: ConversationContext[]) {
+    let index = associations.get(tasks);
+    if (!index || index.contexts !== contexts) {
+        const byId = new Map(contexts.map(c => [c.id, c.link]));
+        const links = new Map<string, number>();
+        tasks.forEach((task, position) => {
+            const link = byId.get(task.contextId || task.id) || task.link;
+            if (link) for (const key of [link.key, link.storedId]) if (!links.has(key)) links.set(key, position);
+        });
+        index = { contexts, links };
+        associations.set(tasks, index);
+    }
+    const { links } = index;
+    return (conversation: Conversation) => {
+        let first = Infinity;
+        for (const id of [conversation.key, conversation.id, ...conversation.aliases]) first = Math.min(first, links.get(id) ?? Infinity);
+        return tasks[first]?.id;
+    };
+}
 export function conversationTaskId(conversation: Conversation, tasks: Task[]): string | undefined {
     const ids = [conversation.key, conversation.id, ...conversation.aliases];
     return tasks.find(task => task.link && (ids.includes(task.link.key) || ids.includes(task.link.storedId)))?.id;

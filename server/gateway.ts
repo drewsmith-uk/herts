@@ -53,17 +53,18 @@ export class Gateway extends EventEmitter {
   private answering = new Set<string>();
   connecting?: Promise<void>; reconnectTimer?: NodeJS.Timeout; heartbeat?: NodeJS.Timeout;
   private scope = new AsyncLocalStorage<string>();
+  private metadataEpoch = 0;
   private metadataByProfile = new Map<string, { at: number; rows: Conversation[] }>();
   private fetchingByProfile = new Map<string, Promise<Conversation[]>>();
   get profile() { return this.scope.getStore() || this.defaultProfile; }
   withProfile<T>(profile: string, fn: () => T): T { return this.scope.run(profile, fn); }
   ref(id: string, profile = this.profile) { return conversationRef(profile, id, this.defaultProfile); }
   get metadata() { return this.metadataByProfile.get(this.profile); }
-  set metadata(value: { at: number; rows: Conversation[] } | undefined) { if (value) this.metadataByProfile.set(this.profile, value); else this.metadataByProfile.clear(); }
+  set metadata(value: { at: number; rows: Conversation[] } | undefined) { if (value) this.metadataByProfile.set(this.profile, value); else { this.metadataEpoch++; this.metadataByProfile.clear(); this.fetchingByProfile.clear(); } }
   get fetchingMetadata() { return this.fetchingByProfile.get(this.profile); }
   set fetchingMetadata(value: Promise<Conversation[]> | undefined) { if (value) this.fetchingByProfile.set(this.profile, value); else this.fetchingByProfile.delete(this.profile); }
   botChats: (profile: string, id: string) => boolean = () => false;
-  constructor(public base: string, private token: string, private excluded: string[] = [], private owned: () => string[] = () => [], public readonly defaultProfile = 'default', private readonly nativeOptions?: NativeGatewayOptions) { super(); if (nativeOptions) this.native = new NativeGateway(nativeOptions); }
+  constructor(public base: string, private token: string, private excluded: string[] = [], private owned: (key: string) => string[] = () => [], public readonly defaultProfile = 'default', private readonly nativeOptions?: NativeGatewayOptions) { super(); if (nativeOptions) this.native = new NativeGateway(nativeOptions); }
   async http(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<any> {
     if (!this.configured) throw new GatewayError('Hermes connection is not configured.');
     let base = this.base, headers: Record<string, string> = { 'X-Hermes-Session-Token': this.token };
@@ -325,7 +326,8 @@ export class Gateway extends EventEmitter {
   async conversations(force = false): Promise<Conversation[]> {
     if (!force && this.metadata && Date.now() - this.metadata.at < 60_000) return this.metadata.rows;
     if (this.fetchingMetadata) return this.fetchingMetadata;
-    this.fetchingMetadata = (async () => {
+    const epoch = this.metadataEpoch;
+    const request = this.fetchingMetadata = (async () => {
       const rows = new Map<string, Conversation>(); let offset = 0;
       for (;;) {
         const result = await this.http(`/api/sessions?profile=${encodeURIComponent(this.profile)}&order=recent&archived=include&limit=100&offset=${offset}&sources=${personalSources.join(',')}`);
@@ -340,24 +342,25 @@ export class Gateway extends EventEmitter {
         if (offset >= 100_000) throw new GatewayError('The conversation listing exceeded its supported window.');
       }
       const all = [...rows.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-      this.metadata = { at: Date.now(), rows: all }; return all;
+      if (epoch === this.metadataEpoch) this.metadata = { at: Date.now(), rows: all };
+      return all;
     })();
-    try { return await this.fetchingMetadata; } finally { this.fetchingMetadata = undefined; }
+    try { return await request; } finally { if (this.fetchingMetadata === request) this.fetchingMetadata = undefined; }
   }
   async conversation(id: string): Promise<Conversation> {
     const parsed = parseConversationRef(id);
     if (parsed.profile && parsed.profile !== this.profile) return this.withProfile(parsed.profile, () => this.conversation(id));
     const rows = await this.conversations(); const c = rows.find(r => r.key === id || r.aliases.includes(id));
     if (c) return this.botChats(this.profile, id) ? { ...c, botChat: true } : c;
-    if (!this.owned().includes(id)) throw new GatewayError('This personal conversation is unavailable.', false, 404);
+    if (!this.owned(id).includes(id)) throw new GatewayError('This personal conversation is unavailable.', false, 404);
     const row = await this.http(`/api/sessions/${encodeURIComponent(parsed.id)}?profile=${encodeURIComponent(this.profile)}`);
     const excluded = [row.id, row._lineage_root_id, ...(row._lineage_ids || [])].some(value => this.excluded.includes(value));
     const canonical = row.title === 'Bot Chat' && this.botChats(this.profile, id) && personalSources.includes(String(row.source || '').toLowerCase()) && !row.room_plumbing;
     if (row.profile !== this.profile || excluded || !(isPersonal(row, this.excluded, true) || canonical) || row.id !== parsed.id) throw new GatewayError('Conversation ownership could not be verified.', false, 404);
     return { profile: this.profile, botChat: this.botChats(this.profile, id), id: this.ref(row._lineage_tip_id || row.id), key: this.ref(row._lineage_root_id || row.id), aliases: [...new Set<string>([row.id, row._lineage_root_id, ...(row._lineage_ids || [])].filter(Boolean))].map(id => this.ref(id)), title: row.title || 'Conversation', preview: '', source: row.source, updatedAt: (row.last_active || row.started_at || 0) * 1000 };
   }
-  async search(query: string) {
-    const rows = await this.conversations(true); if (!query) return rows;
+  async search(query: string, fresh = true) {
+    const rows = await this.conversations(fresh || !this.metadata || Date.now() - this.metadata.at >= 15000); if (!query) return rows;
     const found = await this.http(`/api/sessions/search?profile=${encodeURIComponent(this.profile)}&limit=100&q=${encodeURIComponent(query)}&sources=${personalSources.join(',')}`);
     const hits = new Set((found.results || found.matches || []).flatMap((r: any) => [r.session_id, r.lineage_root]));
     return rows.filter(r => `${r.title} ${r.preview}`.toLowerCase().includes(query.toLowerCase()) || r.aliases.some(id => hits.has(parseConversationRef(id).id)));

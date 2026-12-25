@@ -7,7 +7,7 @@ import { useHoldSensors, holdListeners, useDragClickGuard } from '@herts/plugin-
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { emptyReading, normalizeUrl, sharedUrls, cleanUrl, cleanSharedText, sharedTextRemovalRanges, type UrlCleanup, type ReadingItem, type Article } from './model';
-import { useApp, addReading, readingChange, changeReadingWithUndo, db, sync, publish, getArticle } from './data';
+import { useApp, addReading, readingChange, changeReadingWithUndo, db, sync, publish, getArticle, articleRequestKey } from './data';
 import { ConversationPanel } from '@herts/plugin-api/client';
 import { ConversationHeader } from '@herts/plugin-api/client';
 import { readingReturnTarget, saveReadingReturnTarget, replaceReadingAlias } from './navigation';
@@ -47,7 +47,7 @@ export function ReadingList({ read }: {
 }
 function ReadingMetadata({ item }: { item: ReadingItem }) {
     const state = useApp(), article = state.articleCopies[item.id], pending = state.readingPending.some(p => p.op.itemId === item.id);
-    return <ItemMeta><span>{new URL(item.url).hostname}</span>{pending && <span>Saved on device</span>}{item.readAt !== null ? <span>{date(item.readAt)}</span> : article?.html ? <span><Download size={11}/> Available offline{article.status === 'excerpt' ? ' · excerpt' : ''}</span> : null}</ItemMeta>;
+    return <ItemMeta><span>{new URL(item.url).hostname}</span>{pending && <span>Saved on device</span>}{item.readAt !== null ? <span>{date(item.readAt)}</span> : article?.available ? <span><Download size={11}/> Available offline{article.status === 'excerpt' ? ' · excerpt' : ''}</span> : null}</ItemMeta>;
 }
 function ReadingRow({ item, index, items }: {
     item: ReadingItem;
@@ -58,7 +58,7 @@ function ReadingRow({ item, index, items }: {
     const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging, isOver, activeIndex, overIndex } = useSortable({ id: item.id, disabled: item.readAt !== null });
     const article = state.articleCopies[item.id];
     return <div><ItemRow ref={setNodeRef} className={`task-row reading-row ${isDragging ? 'dragging' : ''} ${isOver && !isDragging ? activeIndex < overIndex ? 'task-insertion-after' : 'task-insertion-before' : ''}`} style={{ transform: CSS.Transform.toString(transform), transition }} {...(item.readAt === null ? attributes : {})} {...holdListeners(listeners)} role="group" tabIndex={-1} aria-label={item.title} aria-roledescription={item.readAt === null ? 'sortable reading item' : undefined} onDragStart={e => e.preventDefault()} leading={<IconButton className="completion-button" aria-label={`${item.readAt === null ? 'Mark read' : 'Mark unread'}: ${item.title}`} onClick={() => void changeReadingWithUndo(item, items[index + 1]?.id || null)}>{item.readAt === null ? <Circle size={21}/> : <Check size={18}/>}</IconButton>} trailing={item.readAt === null && <DragHandle ref={setActivatorNodeRef} {...attributes} {...listeners} aria-label={`Drag ${item.title}`}/>}>
-    <a className="task-title" title={item.title || item.url} aria-label={item.title || item.url} draggable={false} href={readingEntry(item, !!article?.html)}>{readingTitle(item.title, item.url)}</a><ReadingMetadata item={item}/>
+    <a className="task-title" title={item.title || item.url} aria-label={item.title || item.url} draggable={false} href={readingEntry(item, !!article?.available)}>{readingTitle(item.title, item.url)}</a><ReadingMetadata item={item}/>
 
   </ItemRow></div>;
 }
@@ -84,7 +84,7 @@ export function ReadingCapture({ sharedContent, id }: { sharedContent?: import('
       }
       await addReading(chosen, title, undefined, draft.id);
     }
-    const leave = async (sent: boolean) => { await entry.complete(); if (shared) history.replaceState(null, '', '/'); navigate(sent ? `/reading-item/${entry.id}` : '/reading'); };
+    const leave = async (sent: boolean) => { await entry.complete(sent); if (shared) history.replaceState(null, '', '/'); navigate(sent ? `/reading-item/${entry.id}` : '/reading'); };
     return <><a href="#/reading" className="back-link">Reading list</a><PageHeader title="Add to Reading"/>
       {entry.id ? <MessageComposer context={entry.context} persist={entry.persist} quietStatus settingsFields={<CleanupSelect id="reading-capture-cleanup" value={cleanup} onChange={urlCleanup => void entry.updateFields({ urlCleanup })}/>} textPreview={text => {
         const ranges = sharedTextRemovalRanges(text, cleanup);
@@ -147,29 +147,29 @@ function OfflineControls({ item }: { item: ReadingItem }) {
     const enabled = item.offline === 'keep' || (item.offline === 'auto' && (state.snapshot.reading?.autoDownload ?? true));
     const pending = state.readingPending.some(p => p.op.itemId === item.id);
     const downloading = state.articleDownloads.some(key => key.endsWith(`:${item.id}:${item.downloadVersion}`));
-    const label = article?.html ? 'Available offline' : item.readAt !== null ? 'Download removed after reading' : downloading && state.online ? 'Downloading…' : storageError ? 'Download failed' : !state.online ? 'Unavailable offline' : article ? 'Article unavailable' : enabled ? 'Waiting for offline copy' : 'No offline download';
+    const label = article?.available ? 'Available offline' : item.readAt !== null ? 'Download removed after reading' : downloading && state.online ? 'Downloading…' : storageError ? 'Download failed' : !state.online ? 'Unavailable offline' : article ? 'Article unavailable' : enabled ? 'Waiting for offline copy' : 'No offline download';
     return <div className="offline-controls"><p role="status">{label}</p><div className="offline-actions">
       {storageError && <StatusMessage>{storageError}</StatusMessage>}
       {!state.online && item.readAt === null && <p>Reconnect to download this article.</p>}
       {item.readAt !== null && <ActionRow icon={<Download size={20}/>} disabled={pending} onClick={() => run(() => readingChange(item.id, { kind: 'read', read: false }))}>Mark unread to download</ActionRow>}
-      {item.readAt === null && <>{(!enabled || storageError || article && !article.html) ? <ActionRow icon={<Download size={20}/>} disabled={!state.online || pending} onClick={() => run(() => readingChange(item.id, { kind: 'offline', offline: 'keep' }))}>{storageError || article ? 'Retry download' : 'Make available offline'}</ActionRow> : <ActionRow icon={<Trash2 size={20}/>} disabled={pending} onClick={() => run(() => readingChange(item.id, { kind: 'offline', offline: 'remove' }))}>{article?.html ? 'Remove download' : 'Cancel download'}</ActionRow>}</>}
+      {item.readAt === null && <>{(!enabled || storageError || article && !article.available) ? <ActionRow icon={<Download size={20}/>} disabled={!state.online || pending} onClick={() => run(() => readingChange(item.id, { kind: 'offline', offline: 'keep' }))}>{storageError || article ? 'Retry download' : 'Make available offline'}</ActionRow> : <ActionRow icon={<Trash2 size={20}/>} disabled={pending} onClick={() => run(() => readingChange(item.id, { kind: 'offline', offline: 'remove' }))}>{article?.available ? 'Remove download' : 'Cancel download'}</ActionRow>}</>}
       {error && <StatusMessage>{error}</StatusMessage>}
     </div></div>;
 }
 function ArticleContent({ item, active }: { item: ReadingItem; active: boolean }) {
     const state = useApp();
-    const cached = state.articleCopies[item.id];
     const { run: download, error: downloadError } = useReadingAction();
     const storageError = state.articleErrors[item.id]?.version === item.downloadVersion ? state.articleErrors[item.id]?.message : undefined;
     const pending = state.readingPending.some(p => p.op.itemId === item.id);
-    const [article, setArticle] = useState<Article | undefined>(cached), [error, setError] = useState(''), [busy, setBusy] = useState(!cached), [attempt, setAttempt] = useState(0);
+    const [article, setArticle] = useState<Article | undefined>(), [error, setError] = useState(''), [busy, setBusy] = useState(true), [attempt, setAttempt] = useState(0);
     const root = useRef<HTMLDivElement>(null), position = useRef(articlePositions.get(item.id) || 0);
+    const requestKey = articleRequestKey(state, item.id, item.downloadVersion);
     useEffect(() => {
       if (!active) return;
       let current = true; setError(''); setBusy(true);
       void getArticle(item.id).then(value => { if (current && value.version === item.downloadVersion) setArticle(value); }).catch(reason => { if (current) setError(reason.message); }).finally(() => { if (current) setBusy(false); });
       return () => { current = false; };
-    }, [item.id, item.downloadVersion, attempt, state.connectionVersion, active]);
+    }, [requestKey, attempt, state.connectionVersion, active]);
     useLayoutEffect(() => {
       const pane = root.current?.parentElement; if (!pane || !active) return;
       pane.scrollTop = position.current;
@@ -177,7 +177,7 @@ function ArticleContent({ item, active }: { item: ReadingItem; active: boolean }
       pane.addEventListener('scroll', remember, { passive: true });
       return () => pane.removeEventListener('scroll', remember);
     }, [item.id, article?.html, active]);
-    const content = article?.version === item.downloadVersion ? article : cached;
+    const content = article?.version === item.downloadVersion ? article : undefined;
     const downloadFailure = storageError || (content?.status === 'unavailable' ? content.warning || 'Article unavailable.' : '');
     return <div ref={root} className="article-content"><div className="reader-heading"><h1>{item.title}</h1>
       <div className="reader-meta"><span className="reader-source">{content?.siteName || new URL(item.url).hostname}{content?.byline ? ` · ${content.byline}` : ''}</span>

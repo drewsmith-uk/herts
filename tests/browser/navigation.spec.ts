@@ -199,6 +199,9 @@ test('a failed background sync retains connection status and permits retry', asy
   await openConnectionDetails(page);
   const details = page.getByRole('dialog', { name: 'Connection and sync', exact: true });
   await expect(details).toContainText('Updates could not be loaded.');
+  await expect(details.locator('dd').nth(2)).toHaveText('Synchronization needs attention');
+  await page.evaluate(() => (window as any).__HERTS_PLUGIN_RUNTIME__.sdk.sync());
+  await expect(details).not.toContainText('Up to date');
   await expect(details.locator('dd').nth(0)).toHaveText('Connected');
   await expect(details.locator('dd').nth(1)).toHaveText('Connected');
   fail = false;

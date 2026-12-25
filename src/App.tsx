@@ -1,4 +1,5 @@
 import { SettingsGroup } from './ui';
+import { orderedNavigation } from './navigationPreferences';
 import { useNavigationTabs } from './navigationLayout';
 import { UndoToasts } from './UndoToast';
 import { PageHeader, ListPlaceholder, SectionNav, SectionLink, SettingsSection, Button } from './ui';
@@ -26,6 +27,9 @@ function Shell() {
     useVisualViewport();
     const state = useApp(), plugins = usePlugins(), route = useRoute();
     const tabs = useNavigationTabs();
+    const first = orderedNavigation(state.plugins.order).find(id => id === 'conversations' ||
+        state.plugins.entries.some(e => e.enabled && e.manifest.id === id && !pluginError(id) &&
+            (!plugins.some(p => p.id === id) || plugins.some(p => p.id === id && p.definition.tab))));
     const path = route.path === '/' ? (tabs[0]?.path || '/conversations') : route.path, parts = path.split('/').filter(Boolean), [screen, id] = parts;
     const conversationId = screen === 'conversation' && parts.length === 2 ? decodeRouteParameter(id) : undefined;
     const plugin = plugins.find(p => matchPluginRoute(p, path)), match = plugin && matchPluginRoute(plugin, path);
@@ -37,7 +41,7 @@ function Shell() {
     let page;
     if (screen === 'notice')
         page = <NotificationLanding key={id} id={id} online={state.online}/>;
-    else if (!state.loaded || !state.defaultsReady && screen !== 'conversation' || route.path === '/' && state.plugins.entries.some(e => e.enabled && !plugins.some(p => p.id === e.manifest.id) && !pluginError(e.manifest.id)))
+    else if (!state.loaded || !state.defaultsReady && screen !== 'conversation' || route.path === '/' && first && !tabs.some(tab => tab.id === first))
         page = <div className="empty"><LoaderCircle className="spin"/><p>Opening Herts…</p></div>;
     else if (screen === 'conversations')
         page = <Conversations />;
