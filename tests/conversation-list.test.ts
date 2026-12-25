@@ -6,7 +6,12 @@ import type { Conversation } from '../shared/core';
 let useConversationList: typeof import('../src/useConversationList').useConversationList;
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), read: vi.fn(), put: vi.fn(), app: { online: true, connectionVersion: 0 } }));
-vi.mock('../src/data', () => ({ api: mocks.api, db: { kv: { where: () => ({ startsWith: (prefix: string) => ({ toArray: () => mocks.read(prefix) }) }), put: mocks.put } }, useApp: () => mocks.app }));
+vi.mock('../src/data', () => ({ api: mocks.api, db: { kv: {
+  bulkGet: async (keys: string[]) => {
+    const rows = await mocks.read('conversations:');
+    return keys.map(key => rows.find((row: { key: string }) => row.key === key));
+  },
+  where: () => ({ startsWith: (prefix: string) => ({ toArray: () => mocks.read(prefix) }) }), put: mocks.put } }, useApp: () => mocks.app }));
 const conversation = (key: string, updatedAt = 1): Conversation => ({ key, id: key, aliases: [key], title: key, preview: '', source: 'desktop', updatedAt });
 const page = (conversations: Conversation[], hasMore = false) => ({ conversations, hasMore });
 const key = (query = '', offset = 0, showAll = false, filters = '') => `conversations:plugins:${filters}:${showAll}:${query}:${offset}`;

@@ -1,12 +1,13 @@
 import { ComposerTextPreview } from './ComposerTextPreview';
 import { createPortal } from 'react-dom';
 import { cleanLocalFiles } from './fileRetention';
+import { attachmentSize } from './attachmentStorage';
 import { liveQuery } from 'dexie';
 import { useEffect, useLayoutEffect, useRef, useState, useId, type ReactNode } from 'react';
 import { ChevronDown, LoaderCircle, Mic, Paperclip, Send, X } from 'lucide-react';
 import type { Action } from '../shared/core';
 import type { ConversationContext } from '../shared/conversations';
-import { addFile, createLocalConversation, db, getState, saveConversationDraft, submit, useApp, type Draft, type LocalFile } from './data';
+import { addFile, createLocalConversation, db, getState, replaceDraftVersion, saveConversationDraft, submit, useApp, type Draft, type LocalFile } from './data';
 import { copySavedMessage } from './savedMessages';
 import { SavedMessages } from './SavedMessages';
 import { SubmissionRecovery } from './SubmissionRecovery';
@@ -91,10 +92,12 @@ export function MessageComposer({ context, initialText = '', canSend = true, doc
       focusAfterSave.current = false; textarea.current?.focus({ preventScroll: true });
     }
   });
-  async function update(next: Draft) {
+  const pendingWrite = useRef<Promise<unknown> | undefined>(undefined);
+  async function update(value: Draft) {
+    const next = { ...value, version: crypto.randomUUID() };
     const removed = draftRef.current.files.filter(id => !next.files.includes(id));
     const sequence = ++write.current; draftRef.current = next; setDraft(next); setDirty(true); setNotice('');
-    try { await saveDraft(next); if (sequence === write.current) setDirty(false); }
+    try { pendingWrite.current = saveDraft(next); await pendingWrite.current; if (sequence === write.current) setDirty(false); }
     catch { setError('Could not save your draft. Keep this page open until device storage is available.'); throw new Error('Draft storage unavailable'); }
     // Cleanup must not turn a successfully saved message into a failed send.
     if (removed.length) void cleanLocalFiles(removed).catch(() => {});
@@ -114,28 +117,46 @@ export function MessageComposer({ context, initialText = '', canSend = true, doc
   const savingAllowed = loaded && !recording && !busy && !uncertain && !settingsOpen;
   const primarySend = primaryAction !== 'save' || !saveLabel;
   const allowed = !running && loaded && !recording && !busy && !uncertain && canSend && state.online && state.gateway.online;
+  async function finishSubmission(sent: Draft, accepted: boolean, action?: Action) {
+    const clear = accepted && (!action || action.text === sent.text && JSON.stringify(action.uploadIds) === JSON.stringify(sent.files));
+    const next = clear ? { id: sent.id, text: '', files: [], version: crypto.randomUUID() } : { ...sent, submissionId: undefined };
+    if (!await replaceDraftVersion(sent, next)) return;
+    if (clear) {
+      if (sent.files.length) void cleanLocalFiles(sent.files).catch(() => {});
+      setExpanded(false);
+      await onSent?.();
+    }
+  }
   async function commit(send: boolean) {
     if (working.current || attaching.current || voiceBusy.current || settingsOpen || !savingAllowed || (send && (!allowed || document.hidden))) return;
     const current = draftRef.current; if (!current.text.trim() && !current.files.length && (send || !allowSaveEmpty)) return;
     working.current = true; setBusy(true); setError('');
     let submitted: (Draft & { submissionId: string }) | undefined;
     try {
-      const transformed = transformDraft?.(current) || current;
+      await pendingWrite.current;
+      let transformed = transformDraft?.(current) || current;
+      if (!current.version && !await db.drafts.get(current.id)) {
+        await update(transformed);
+        transformed = draftRef.current;
+      } else if (transformed !== current) {
+        transformed = { ...transformed, version: crypto.randomUUID() };
+        if (!await replaceDraftVersion(current, transformed)) throw new Error('The draft changed. Check it before continuing.');
+      }
       submitted = send ? { ...transformed, submissionId: crypto.randomUUID() } : undefined;
       if (submitted) {
         setSubmitting(true); onSubmissionChange?.(submitted); onSending?.();
         if (onSubmissionChange) setExpanded(false);
       }
-      if (transformed !== current) await update(transformed);
-      else await persistDraft(current);
+      if (!persist) await ensure();
       await prepare?.(transformed);
       if (submitted) {
-        const id = submitted.submissionId; await update(submitted);
+        const id = submitted.submissionId;
+        if (!await replaceDraftVersion(transformed, submitted)) throw new Error('The draft changed. Check it before sending.');
         recovery.current = { id, draft: submitted };
         await submit({ id, contextId: context.id, kind: 'send', text: transformed.text, uploadIds: transformed.files });
         recovery.current = undefined;
-        await update({ id: context.id, text: '', files: [] });
-        setExpanded(false); await onSent?.();
+        reconciled.current.add(id);
+        await finishSubmission(submitted, true);
       } else { await onSaved?.(); setNotice('Saved. Your message has not been sent.'); }
     } catch (e) {
       const submissionId = submitted?.submissionId;
@@ -151,14 +172,12 @@ export function MessageComposer({ context, initialText = '', canSend = true, doc
     const pending = recovery.current || (loaded && draft.submissionId ? { id: draft.submissionId, draft } : undefined);
     if (!pending || working.current || reconciled.current.has(pending.id)) return;
     const action = state.actions.find(a => a.id === pending.id);
-    if (action?.receipt === 'rejected') { recovery.current = undefined; reconciled.current.add(pending.id); void update({ ...draftRef.current, submissionId: undefined }).catch(() => {}); return; }
+    if (action?.receipt === 'rejected') { recovery.current = undefined; reconciled.current.add(pending.id); void finishSubmission(pending.draft, false).catch(e => setError(e.message)); return; }
     if (action?.receipt !== 'accepted') return;
     recovery.current = undefined; reconciled.current.add(pending.id); working.current = true; setBusy(true);
     void (async () => {
-      const unchanged = action.text === draftRef.current.text && JSON.stringify(action.uploadIds) === JSON.stringify(draftRef.current.files);
-      await update(unchanged ? { id: context.id, text: '', files: [] } : { ...draftRef.current, submissionId: undefined });
+      await finishSubmission(pending.draft, true, action);
       setError('');
-      if (unchanged) { setExpanded(false); await onSent?.(); } else setNotice('Your previous message was sent. Your new draft is still here.');
     })().catch(e => setError((e as Error).message)).finally(() => { working.current = false; setBusy(false); });
   }, [state.actions, busy, loaded, draft.submissionId]);
   async function restore(action: Action) {
@@ -183,7 +202,7 @@ export function MessageComposer({ context, initialText = '', canSend = true, doc
     <form className="composer" onSubmit={event => { event.preventDefault(); void commit(primarySend); }}>
       {textPreview ? <div className={`composer-text-input ${hasPreview ? 'has-text-preview' : ''}`}>{editor}{hasPreview && <ComposerTextPreview textarea={textarea}>{preview}</ComposerTextPreview>}</div> : editor}
       {hasPreview && textPreviewHint && <p id={previewHintId} className="composer-preview-hint">{textPreviewHint}</p>}
-      {!showingSubmission && files.length > 0 && <div className="attachment-list">{files.map(file => <span className="attachment" key={file.id}><Paperclip size={13}/>{file.name}<small>{Math.ceil(file.blob.size / 1024)} KB</small><button type="button" className="icon-button" aria-label={`Remove ${file.name}`} disabled={busy} onClick={() => void update({ ...draftRef.current, files: draftRef.current.files.filter(id => id !== file.id), submissionId: undefined }).catch(() => {})}><X size={14}/></button></span>)}</div>}
+      {!showingSubmission && files.length > 0 && <div className="attachment-list">{files.map(file => <span className="attachment" key={file.id}><Paperclip size={13}/>{file.name}<small>{Math.ceil(attachmentSize(file.blob) / 1024)} KB</small><button type="button" className="icon-button" aria-label={`Remove ${file.name}`} disabled={busy} onClick={() => void update({ ...draftRef.current, files: draftRef.current.files.filter(id => id !== file.id), submissionId: undefined }).catch(() => {})}><X size={14}/></button></span>)}</div>}
       <div className="composer-tools"><div className="button-row"><button type="button" className="icon-button" aria-label="Attach files" disabled={!loaded || busy} onClick={() => { open(false); input.current?.click(); }}><Paperclip size={20}/></button><input type="file" ref={input} hidden multiple onChange={event => void attach(event.target.files)}/><Voice owner={voiceOwner || `chat:${context.id}`} disabled={busy || !loaded} startRequest={recordRequest} onModeChange={mode => { voiceBusy.current = mode !== 'idle'; setRecording(mode !== 'idle'); if (mode !== 'idle') open(false); }} onRecording={() => persistDraft(draftRef.current)} onTranscript={text => update({ ...draftRef.current, text: [draftRef.current.text, text].filter(Boolean).join('\n'), submissionId: undefined }).then(() => { open(false); })}/></div>
         <div className="composer-submit">{secondarySave}<button type={primarySend ? 'submit' : 'button'} className={primarySend ? 'primary-button send-button' : 'send-button'} disabled={!allowed || !hasDraft} onClick={primarySend ? undefined : () => void commit(true)}>{busy ? <LoaderCircle size={16} className="spin"/> : <Send size={16}/>} {sendLabel}</button>{!primarySend && <button type="submit" className="primary-button" disabled={!savingAllowed || (!hasDraft && !allowSaveEmpty)}>{saveLabel}</button>}</div>
       </div>

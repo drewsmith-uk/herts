@@ -240,6 +240,7 @@ test('a repeated message stays pending while its new attachment uploads', async 
   const before = await execution(request);
   await page.route('**/api/v1/conversations/*/history?*', async route => {
     const response = await route.fetch(), history = await response.json();
+    if (history.unchanged) return route.fulfill({ response });
     for (const message of history.messages) message.timestamp = Date.now() / 1000 + 60;
     await route.fulfill({ response, json: history });
   });

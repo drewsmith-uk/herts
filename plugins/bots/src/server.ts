@@ -7,13 +7,16 @@ export default function activate(api: ServerServices): ServerPlugin {
   const refresh = () => loading ||= (async () => {
     try {
       const bots = await hermes.bots();
-      if (!api.signal.aborted) api.transaction(tx => {
-        if (JSON.stringify(tx.get('roster')) !== JSON.stringify(bots)) tx.put('roster', bots);
-        if (tx.get('error')) tx.delete('error');
+      if (api.signal.aborted) return bots;
+      const changed = JSON.stringify(api.get('roster')) !== JSON.stringify(bots);
+      const failed = api.get('error') !== undefined;
+      if (changed || failed) api.transaction(tx => {
+        if (changed) tx.put('roster', bots);
+        if (failed) tx.delete('error');
       });
       return bots;
     } catch (error) {
-      if (!api.signal.aborted) api.transaction(tx => tx.put('error', (error as Error).message));
+      if (!api.signal.aborted && api.get('error') !== (error as Error).message) api.transaction(tx => tx.put('error', (error as Error).message));
       throw error;
     } finally { loading = undefined; }
   })();

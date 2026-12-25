@@ -225,8 +225,11 @@ for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], 
   });
 }
 
-for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], [390, 480]]) {
-  test(`unconfirmed message recovery stays compact at ${width}x${height}`, async ({ page }) => {
+test.describe(() => {
+  // WebKit can send the request through the service worker before Playwright can block it.
+  test.use({ serviceWorkers: 'block' });
+
+  for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], [390, 480]]) test(`unconfirmed message recovery stays compact at ${width}x${height}`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await page.route('**/api/v1/actions', route => route.abort());
     await page.goto('/#/new');
@@ -295,7 +298,7 @@ for (const [width, height] of [[320, 844], [390, 844], [768, 844], [1280, 844], 
       await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
     } finally { hold = false; release(); }
   });
-}
+});
 
 test('model settings wrap only when the available width requires it', async ({ page }) => {
   await page.route('**/api/v1/session-settings?*', async route => {

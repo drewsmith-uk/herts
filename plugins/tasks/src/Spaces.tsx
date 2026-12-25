@@ -2,7 +2,7 @@ import { SettingsSection, DialogFrame, FormField, ButtonLink } from '@herts/plug
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Layers, Plus, Trash2 } from 'lucide-react';
 import { liveQuery } from '@herts/plugin-api/client';
-import { useDroppable } from '@dnd-kit/core';
+import { useDndContext, useDroppable } from '@dnd-kit/core';
 import { originalSpaceId, spaceName, spacePath, type Space } from './model';
 import { db, useApp, createSpace, renameSpace, deleteSpace, setDefaultSpace, rememberSpace, resolveSpaceConflict, type PendingSpace } from './data';
 import { taskSpaceId } from './model';
@@ -28,12 +28,22 @@ export function SpaceSwitcher({ spaceId, label = 'Viewing space' }: {
     const state = useApp();
     return <label className="space-switcher"><span>SPACE</span><select aria-label={label} value={spaceId} onChange={e => { rememberSpace(e.target.value); location.hash = spacePath(e.target.value); }}>{state.snapshot.spaces?.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}</select></label>;
 }
+function SpaceScrollSurface() {
+    const id = 'space-tabs-scroll-surface';
+    const { setNodeRef, over } = useDroppable({ id, data: { kind: 'scroll-surface' } });
+    const { measureDroppableContainers } = useDndContext();
+    const overTabs = over?.id === id || String(over?.id).startsWith('task-list:spaces:');
+    // Measure the tab strip after entry, even if the pointer stops at the edge.
+    useEffect(() => {
+        if (overTabs) measureDroppableContainers([id]);
+    }, [overTabs, measureDroppableContainers]);
+    return <span ref={setNodeRef} className="space-scroll-surface" aria-hidden="true"/>;
+}
 export function SpaceTabs({ spaceId }: {
     spaceId: string;
 }) {
     const { snapshot } = useApp(), { activeTask } = useTaskInteractions();
     const tabs = useRef<HTMLElement>(null), [creating, setCreating] = useState(false);
-    const { setNodeRef: setScrollSurface } = useDroppable({ id: 'space-tabs-scroll-surface', data: { kind: 'scroll-surface' } });
     useLayoutEffect(() => {
         const container = tabs.current, selected = container?.querySelector<HTMLElement>('[aria-current="page"]');
         if (!container || !selected)
@@ -47,7 +57,7 @@ export function SpaceTabs({ spaceId }: {
             container.scrollLeft += item.right - bounds.right + 4;
     }, [spaceId, snapshot.spaces?.map(space => space.name).join('\n')]);
     return <><div className="task-space-bar"><nav ref={tabs} className="space-tabs" aria-label="Task spaces" data-task-drop-scroll>
-    <span ref={setScrollSurface} className="space-scroll-surface" aria-hidden="true"/>
+    <SpaceScrollSurface/>
     {snapshot.spaces?.map(space => <TaskDropLink key={space.id} surface="spaces" status="inbox" spaceId={space.id} className={`space-tab ${space.id === spaceId ? 'active' : ''}`} current={space.id === spaceId} destinationLabel={`${space.name} Inbox`} title={space.name}><span>{space.name}</span></TaskDropLink>)}
     <button className="space-add" aria-label="Create space" title="Create space" disabled={!!activeTask} onClick={() => setCreating(true)}><Plus size={20}/></button>
   </nav></div>{creating && <CreateSpaceDialog close={() => setCreating(false)}/>}</>;

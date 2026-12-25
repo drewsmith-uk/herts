@@ -75,7 +75,7 @@ export function useEntryDraft(adapter: CaptureAdapter) {
     if (!getState().snapshot.contexts.some(c => c.id === id)) await createLocalConversation(values.current.title || (adapter.pluginId ? title : '') || 'New conversation', id);
     await db.transaction('rw', db.kv, async () => {
       if (adapter.pluginId && ((await db.kv.get(`plugin-generation:${adapter.pluginId}`))?.value ?? 0) !== generation) throw new Error('This plugin was reset. Reopen this entry.');
-      if (!staged || draftIsCurrent(journalKey, staged)) await db.kv.put({ key: `entry-fields:${id}`, value: staged?.value || values.current });
+      if (staged ? draftIsCurrent(journalKey, staged) : !await db.kv.get(`entry-fields:${id}`)) await db.kv.put({ key: `entry-fields:${id}`, value: staged?.value || values.current });
       await db.kv.put({ key: `entry-route:${id}`, value: current.current.route(id) });
     });
     if (staged) acknowledgeDraft(journalKey, staged);
@@ -90,13 +90,21 @@ export function useEntryDraft(adapter: CaptureAdapter) {
     try { const staged = stageDraft(`${adapter.pluginId || 'core'}:${generation ?? 0}:entry-fields:${id}`, next); await saveMetadata('', staged); }
     catch (e) { setError((e as Error).message); }
   }
-  async function complete() {
+  async function complete(sent = false) {
     guard();
-    await db.transaction('rw', db.kv, async () => {
+    const completed = await db.transaction('rw', db.kv, db.drafts, db.recordings, async () => {
+      const draft = await db.drafts.get(id);
+      const fields = (await db.kv.get(`entry-fields:${id}`))?.value;
+      if (pendingDraft(`core:draft:${id}`) || pendingDraft(`${adapter.pluginId || 'core'}:${generation ?? 0}:entry-fields:${id}`) ||
+          fields && JSON.stringify(fields) !== JSON.stringify(values.current) ||
+          await db.recordings.where('owner').equals(`chat:${id}`).count()) return false;
+      if (draft?.submissionId || sent && (draft?.text || draft?.files.length)) return false;
       if ((await db.kv.get(key))?.value === id) await db.kv.delete(key);
       await db.kv.delete(`entry-route:${id}`);
       if (adapter.pluginId) await db.kv.bulkDelete([`context-draft:${id}`, `entry-owner:${id}`]);
+      return true;
     });
+    if (!completed) return;
     await current.current.legacy?.clear();
     await rebuild();
   }

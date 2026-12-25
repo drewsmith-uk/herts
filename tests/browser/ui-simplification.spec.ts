@@ -47,6 +47,7 @@ test('reading remains usable when the last unread item is marked read', async ({
   await page.goto('/#/reading');
   await expect(page.getByRole('button', { name: 'Edit list', exact: true })).toHaveCount(0);
   await page.getByRole('link', { name: 'The last article', exact: true }).click();
+  await page.getByRole('link', { name: 'Discussion', exact: true }).click();
   await expect(page.getByLabel(/^(Message Hermes|Add a task)$/)).toBeEditable();
   await expect(page.getByRole('button', { name: /^(Send|Send to Hermes)$/, exact: true })).toBeEnabled();
   await expect(page.locator('.composer-note')).toContainText('Not sent');

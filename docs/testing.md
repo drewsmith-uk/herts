@@ -284,3 +284,22 @@ It also checks reading entry modes and offline discussion drafts.
 The action checks include a 480-pixel viewport height.
 `header-spacing.spec.ts` checks title editors without moving the fixed header.
 Inspect the generated screenshots before release. Bounds checks do not prove visual consistency.
+
+## Loading and sync measurements
+
+Use a separate test directory for each production build.
+Stop other browser fixtures before the measurement.
+Run `node --import tsx scripts/measure-herts.mjs` after the build.
+The script starts a temporary Herts installation with synthetic data and a Hermes fixture.
+It uses the same local ports as the browser tests.
+
+The default run measures five minutes of inactivity and 20 trials for each network condition.
+Set `TRIALS` and `IDLE_SECONDS` to change these values.
+The test server changes bot activity times on each check.
+Set `STABLE_ROSTER=1` to keep these times constant.
+Set `TRIALS=0` to measure only inactive screens and article reads.
+The output contains one JSON record per measurement.
+See the [loading and sync measurements](loading-sync-results.md) for a comparison.
+Times use milliseconds.
+Compare the median and the 95th percentile on the same device.
+Compare request counts, response body sizes and storage operations separately.

@@ -6,6 +6,7 @@ export class BrowserTransport implements Transport {
   private channel?: RTCDataChannel;
   private microphone?: MediaStream;
   private readonly audio = new Audio();
+  private playback?: AudioContext;
   private disposed = false;
   private stopped = false;
   private muted = false;
@@ -29,7 +30,10 @@ export class BrowserTransport implements Transport {
     const peer = new RTCPeerConnection(); this.peer = peer;
     peer.addEventListener('track', event => {
       if (this.disposed || this.stopped) { event.track.stop(); return; }
-      this.audio.srcObject = new MediaStream([event.track]);
+      const stream = new MediaStream([event.track]);
+      this.stopBoost();
+      this.audio.srcObject = stream;
+      this.boostPlayback(stream);
       void this.audio.play().catch(() => { if (!this.stopped && !this.disposed) this.lost(); });
     });
     peer.addEventListener('connectionstatechange', () => {
@@ -65,6 +69,42 @@ export class BrowserTransport implements Transport {
     await peer.setRemoteDescription({ type: 'answer', sdp: result.transport.sdp });
   }
 
+  private boostPlayback(stream: MediaStream) {
+    try {
+      const context = new AudioContext();
+      this.playback = context;
+      const source = context.createMediaStreamSource(stream);
+      const gain = context.createGain();
+      gain.gain.value = 1.6;
+      const limiter = context.createDynamicsCompressor();
+      limiter.threshold.value = -4;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.003;
+      source.connect(gain).connect(limiter).connect(context.destination);
+      const selectOutput = () => {
+        if (this.playback === context) this.audio.muted = context.state === 'running';
+      };
+      context.onstatechange = selectOutput;
+      selectOutput();
+      if (context.state !== 'running') void context.resume().catch(() => {
+        if (this.playback === context) this.stopBoost();
+      });
+    } catch {
+      this.stopBoost();
+    }
+  }
+
+  private stopBoost() {
+    const context = this.playback;
+    this.playback = undefined;
+    if (context) {
+      context.onstatechange = null;
+      void context.close().catch(() => {});
+    }
+    this.audio.muted = false;
+  }
+
   send(event: Record<string, unknown>) {
     if (this.disposed || this.channel?.readyState !== 'open') return false;
     try { this.channel.send(JSON.stringify(event)); return true; }
@@ -80,6 +120,7 @@ export class BrowserTransport implements Transport {
     this.stopped = true;
     this.microphone?.getTracks().forEach(track => track.stop());
     this.audio.pause();
+    this.stopBoost();
     const stream = this.audio.srcObject;
     if (stream instanceof MediaStream) stream.getTracks().forEach(track => track.stop());
     this.audio.srcObject = null;

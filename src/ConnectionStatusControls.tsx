@@ -34,7 +34,7 @@ export function ConnectionStatusRow() {
       <p role="status">{status.label}</p>
       <dl><dt>Herts</dt><dd>{!state.connectionChecked ? 'Checking connection' : state.online ? 'Connected' : 'Server unavailable'}</dd>
         <dt>Hermes</dt><dd>{!state.online ? 'Unavailable' : state.gateway.online ? 'Connected' : state.gateway.configured ? 'Unavailable' : 'Not configured'}</dd>
-        <dt>Sync</dt><dd>{status.pending ? `${status.pending} pending` : 'Up to date'}</dd>
+        <dt>Sync</dt><dd>{status.pending ? `${status.pending} pending` : status.kind === 'synced' ? 'Up to date' : status.label}</dd>
       </dl>
       {(state.error || state.syncError || state.gateway.promptError || error) && <StatusMessage>{state.error || state.syncError || state.gateway.promptError || error}</StatusMessage>}
       <Button disabled={retrying} onClick={() => void retry()}>{retrying ? 'Checking…' : 'Check again'}</Button>

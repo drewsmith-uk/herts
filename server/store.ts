@@ -129,6 +129,11 @@ export class Store extends LegacyFeatures {
   }
   saveReceipt(id: string, payload: unknown, data: unknown) { this.db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(id, digest(payload), JSON.stringify(data)); }
   contexts(): ConversationContext[] { return (this.db.prepare('SELECT data FROM contexts').all() as any[]).map(r => JSON.parse(r.data)); }
+  contextByAlias(alias: string): ConversationContext | undefined {
+    const row = this.db.prepare('SELECT data FROM contexts JOIN context_aliases ON context_id=contexts.id WHERE alias=?').get(alias) as { data: string } | undefined;
+    const context: ConversationContext | undefined = row && JSON.parse(row.data);
+    return context?.aliases.includes(alias) ? context : undefined;
+  }
   context(id: string): ConversationContext | undefined {
     const ref = this.db.prepare("SELECT name FROM sqlite_master WHERE name='context_references'").get() ? this.db.prepare('SELECT context_id FROM context_references WHERE id=?').get(id) as any : undefined;
     const key = ref?.context_id || (this.db.prepare("SELECT name FROM sqlite_master WHERE name='context_references'").get() ? id : this.task(id)?.contextId || id);

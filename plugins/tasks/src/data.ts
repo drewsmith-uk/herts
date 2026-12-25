@@ -1,5 +1,5 @@
-import { useCore, getCore, pluginLocal, mutatePlugin, resolvePluginOperation, sync, refresh, conversationDrafts, createLocalConversation, entryDraftStatus, type CoreState } from '@herts/plugin-api/client';
-import { conversationTaskId, applySpaceOp, emptySnapshot, originalSpaceId, taskSpaceId, spaceLists, spaceName, type Snapshot, type TaskOp, type SpaceOp, type Status, type Task } from './model';
+import { useCore, getCore, pluginLocal, mutatePlugin, resolvePluginOperation, sync, refresh, conversationDrafts, createLocalConversation, entryDraftStatus, publish, type CoreState } from '@herts/plugin-api/client';
+import { taskMatcher, applySpaceOp, emptySnapshot, originalSpaceId, taskSpaceId, spaceLists, spaceName, type Snapshot, type TaskOp, type SpaceOp, type Status, type Task } from './model';
 export interface Pending {
     id: string;
     op: TaskOp;
@@ -21,9 +21,17 @@ export interface LinkIntent {
     status?: Status;
     at: number;
 }
+const projected = new WeakMap<Snapshot, Snapshot & { contexts: CoreState['snapshot']['contexts'] }>();
 function adapt(core: CoreState) {
     const data = (core.pluginData.tasks?.records.state || emptySnapshot()) as Snapshot, remote = (core.pluginRemote.tasks?.records.state || emptySnapshot()) as Snapshot;
-    const project = (s: Snapshot) => ({ ...s, contexts: core.snapshot.contexts, tasks: s.tasks.map(t => ({ ...t, link: core.snapshot.contexts.find(c => c.id === t.contextId)?.link || t.link })) });
+    const project = (s: Snapshot) => {
+        const contexts = core.snapshot.contexts, cached = projected.get(s);
+        if (cached?.contexts === contexts) return cached;
+        const links = new Map(contexts.map(c => [c.id, c.link]));
+        const result = { ...s, contexts, tasks: s.tasks.map(t => ({ ...t, link: links.get(t.contextId || t.id) || t.link })) };
+        projected.set(s, result);
+        return result;
+    };
     const pending = core.pluginPending.filter(p => p.pluginId === 'tasks');
     return { ...core, snapshot: project(data), remote: project(remote), pending: pending.filter(p => p.operation.command === 'task').map(p => ({ id: p.id, op: p.operation.input as TaskOp, order: p.order, conflict: p.conflict })), linkPending: pending.filter(p => p.operation.command === 'link').map(p => ({ id: p.id, op: p.operation.input as LinkIntent, conflict: p.conflict })), spacePending: pending.filter(p => p.operation.command === 'space').map(p => ({ id: p.id, op: p.operation.input as SpaceOp, order: p.order, conflict: p.conflict })), viewedSpaceId: data.spaces?.some(s => s.id === localViewed) ? localViewed : data.defaultSpaceId || originalSpaceId };
 }
@@ -32,7 +40,13 @@ export function useApp() { return adapt(useCore()); }
 const current = () => adapt(getCore());
 export const db = { get kv() { return pluginLocal('tasks').kv; }, get drafts() { return pluginLocal('tasks').drafts; } };
 export { refresh };
-export async function initialiseTasks() { const saved = await db.kv.get('viewed-space'); localViewed = saved?.value || ''; await refresh(); }
+export async function initialiseTasks() {
+    const saved = await db.kv.get('viewed-space');
+    localViewed = saved?.value || '';
+    if (localViewed) publish();
+    const core = getCore();
+    if (core.online && !core.pluginRemote.tasks?.records.state) await refresh(true);
+}
 export function rememberSpace(id: string) { localViewed = id; void db.kv.put({ key: 'viewed-space', value: id }); }
 export async function mutate(op: TaskOp) { return mutatePlugin('tasks', 'task', op, current().snapshot.tasks.find(task => task.id === op.taskId)?.contextId || op.taskId); }
 export async function createTask(title: string, spaceId = current().snapshot.defaultSpaceId || originalSpaceId, taskId: string = crypto.randomUUID()) { if (!current().snapshot.tasks.some(task => task.id === taskId)) await mutate({ id: taskId, taskId, spaceId, kind: 'create', title: title.trim(), at: Date.now() }); return taskId; }
@@ -89,7 +103,8 @@ export async function resolveSpaceConflict(id: string, keep: boolean, name?: str
     return; if (p.op.kind === 'create' && !keep)
     throw new Error('Choose a new name to preserve this space and its saved tasks.'); return resolvePluginOperation(id, keep ? { ...p.op, at: Date.now(), ...(name !== undefined ? { name: name.trim() } : {}), ...(['rename', 'delete'].includes(p.op.kind) ? { baseName: state.remote.spaces?.find(s => s.id === p.op.spaceId)?.name } : {}), ...(['default', 'delete'].includes(p.op.kind) ? { baseDefaultSpaceId: state.remote.defaultSpaceId } : {}) } : undefined); }
 
-export function linkedTaskId(conversation:import('@herts/plugin-api/types').Conversation){return conversationTaskId(conversation,current().snapshot.tasks);}
+export function linkedTaskId(conversation:import('@herts/plugin-api/types').Conversation){const core = getCore();
+    return taskMatcher((core.pluginData.tasks?.records.state as Snapshot | undefined)?.tasks || [], core.snapshot.contexts)(conversation);}
 export function taskInboxName(id: string) {
     const { snapshot } = current();
     return `${spaceName(snapshot, snapshot.tasks.find(t => t.id === id)?.spaceId)} Inbox`;

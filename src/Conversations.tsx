@@ -71,6 +71,7 @@ export function Conversations() {
     }
     catch (e) {
         setActionError((e as Error).message);
+        if (state.online) retryList();
     }
     finally {
         setWorking('');
@@ -140,7 +141,7 @@ export function ConversationView({ id, actions, children, className = '', backHr
         history.replaceState(history.state, '', `/#/conversation/${context.id}`);
         dispatchEvent(new PopStateEvent('popstate'));
     }, [id, context?.id, context?.link?.storedId, context?.aliases]);
-    useEffect(() => { let alive = true; void db.kv.toArray().then(rows => { const c = rows.filter(r => r.key.startsWith('conversations:')).flatMap(r => r.value.conversations || []).find(c => c.key === id || c.id === id || c.aliases.includes(id)); if (alive && c)
+    useEffect(() => { let alive = true; void db.kv.where('key').startsWith('conversations:').toArray().then(rows => { const c = rows.flatMap(r => r.value.conversations || []).find(c => c.key === id || c.id === id || c.aliases.includes(id)); if (alive && c)
         setConversation(c); }); return () => { alive = false; }; }, [id]);
     useEffect(() => { if (context || !state.online)
         return; let alive = true; void openConversation(id).catch(e => { if (alive)
@@ -176,7 +177,7 @@ export function NewConversation({ id, shared, initialId }: { id?: string; shared
         persist: entry.persist, allowSaveEmpty: entry.context.title !== 'New conversation',
         onSaved: async () => { await entry.complete(); if (active.current) location.hash = '/conversations'; },
         onSent: async () => {
-          await entry.complete();
+          await entry.complete(true);
           if (!active.current) return;
           history.replaceState(null, '', `/#/draft/${entry.id}`); dispatchEvent(new PopStateEvent('popstate'));
         },

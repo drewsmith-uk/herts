@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ServerServices, ServerPlugin, Transaction } from '@herts/plugin-api/server';
 import { Conflict } from '@herts/plugin-api/types';
-import { applySpaceOp, applyTaskOp, emptySnapshot, originalSpaceId, spaceLists, statuses, type Snapshot, type TaskOp, type SpaceOp, spaceName } from './model.js';
+import { taskMatcher, applySpaceOp, applyTaskOp, emptySnapshot, originalSpaceId, spaceLists, statuses, type Snapshot, type TaskOp, type SpaceOp, spaceName } from './model.js';
 const uuid = z.string().uuid();
 const taskSchema = z.object({ id: uuid, taskId: uuid, kind: z.enum(['create', 'title', 'move', 'snooze']), at: z.number().int().positive(), title: z.string().trim().min(1).max(2000).optional(), status: z.enum(statuses).optional(), spaceId: uuid.optional(), baseSpaceId: uuid.optional(), beforeId: uuid.nullable().optional(), baseTitle: z.string().optional(), baseStatus: z.enum(statuses).optional(), listVersion: z.number().int().nonnegative().optional(), snoozedUntil: z.number().int().positive().max(8640000000000000).optional(), restoreCompletedAt: z.number().int().positive().max(8640000000000000).optional(), baseSnoozeId: uuid.nullable().optional() }).strict().superRefine((v, ctx) => {
     if (['create', 'title'].includes(v.kind) && !v.title)
@@ -70,7 +70,14 @@ export default function activate(api: ServerServices): ServerPlugin {
             },
         },
         start() { wake(api.resumed); api.interval(() => wake(), 1000); },
-        conversationList(conversation) { const contexts = new Map(api.contexts().map(c => [c.id, c])); const ids = [conversation.id, conversation.key, ...conversation.aliases]; const task = snapshot().tasks.find(t => { const link = contexts.get(t.contextId || t.id)?.link || t.link; return link && (ids.includes(link.key) || ids.includes(link.storedId)); }); return task ? { filters: ['linked'], data: { taskId: task.id } } : {}; },
+        prepareConversationList(contexts) {
+            const lookup = taskMatcher(snapshot().tasks, contexts);
+            return conversation => {
+                const taskId = lookup(conversation);
+                return taskId ? { filters: ['linked'], data: { taskId } } : {};
+            };
+        },
+        conversationList(conversation) { return this.prepareConversationList!(api.contexts())(conversation); },
         conversation(context) { const task = snapshot().tasks.find(t => t.contextId === context.id); return task ? { title: task.title, route: `/task/${task.id}` } : undefined; },
     };
 }

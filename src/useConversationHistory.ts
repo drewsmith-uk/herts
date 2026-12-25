@@ -100,7 +100,13 @@ export function useConversationHistory(conversationId: string, version: string |
     return () => { save(); cancelAnimationFrame(frame); observer.disconnect(); view.removeEventListener('scroll', scroll); view.removeEventListener('wheel', wheel); view.removeEventListener('conversation-position', position); request.current++; controller.current?.abort(); };
   }, [conversationId]);
   async function fetchPage(offset: number, signal: AbortSignal, priority = false) {
-    return foregroundRead(() => cacheRead(`history:${conversationId}:latest:${offset}`, () => api(`/conversations/${encodeURIComponent(conversationId)}/history?order=latest&offset=${offset}`, undefined, 'GET', 45000, signal), readHistory), priority);
+    const previous = offset === 0 && !error ? (buffered.current || currentPages.current).at(-1) : undefined;
+    return foregroundRead(() => cacheRead(`history:${conversationId}:latest:${offset}`, async () => {
+      const result = await api(`/conversations/${encodeURIComponent(conversationId)}/history?order=latest&offset=${offset}`,
+        undefined, 'GET', 45000, signal, false, { 'X-Herts-History': previous?.version || '1' });
+      if (signal.aborted) throw signal.reason;
+      return result.unchanged && previous?.version && previous.version === result.version ? previous : result;
+    }, readHistory, previous), priority);
   }
   async function refreshTail(explicit = false, recover = false) {
     if (!conversationId || document.hidden || (!explicit && !navigator.onLine)) return;
@@ -110,7 +116,9 @@ export function useConversationHistory(conversationId: string, version: string |
     if (explicit) { setBusy(true); setError(''); }
     try {
       const result = await fetchPage(0, control.signal, explicit || recover); if (generation !== request.current) return;
-      setError(''); setCached(result.cached);
+      setError(result.storageError ? 'Free device storage and refresh to save these messages offline.' : '');
+      setCached(result.cached);
+      if (result.value === buffered.current?.at(-1) || result.value === currentPages.current.at(-1)) return;
       if (sameTail(currentPages.current.at(-1), result.value)) return;
       const next = [result.value], old = currentPages.current;
       // Refresh the loaded window, not just its tail. Fetch through its oldest
@@ -130,7 +138,7 @@ export function useConversationHistory(conversationId: string, version: string |
       if (generation !== request.current || control.signal.aborted) return;
       if (!currentPages.current.length) {
         const prefix = `history:${conversationId}:`;
-        const saved = (await db.kv.toArray()).filter(row => row.key.startsWith(prefix) && /^\d+$/.test(row.key.slice(prefix.length))).map(row => row.value).filter(isHistory).sort((a, b) => a.offset - b.offset);
+        const saved = (await db.kv.where('key').startsWith(prefix).toArray()).filter(row => /^\d+$/.test(row.key.slice(prefix.length))).map(row => row.value).filter(isHistory).sort((a, b) => a.offset - b.offset);
         if (generation !== request.current) return;
         if (saved.length) { apply(saved.map(page => ({ ...page, order: 'oldest', hasMore: false })), true); return; }
       }
@@ -150,7 +158,7 @@ export function useConversationHistory(conversationId: string, version: string |
     // page look empty and forces a second large reposition when history arrives.
     void (async () => {
       if (!currentPages.current.length) {
-        const saved = (await db.kv.get(`history:${conversationId}:latest:0`))?.value;
+        const saved = (await db.kv.get(`history:${conversationId}:latest:0`).catch(() => undefined))?.value;
         if (alive && isHistory(saved)) apply([saved], true);
       }
       if (alive) await refreshTail(true);
@@ -173,8 +181,11 @@ export function useConversationHistory(conversationId: string, version: string |
     return () => timers.forEach(clearTimeout);
   }, [conversationId, version]);
   useEffect(() => {
-    if (!active && !cached && !error) return;
-    const timer = setInterval(() => void refreshTail(), active ? 2000 : 8000); return () => clearInterval(timer);
+    if (!conversationId) return;
+    const check = () => { void refreshTail(); };
+    const timer = setInterval(check, active ? 2000 : cached || error ? 8000 : 15000);
+    window.addEventListener('herts-history', check);
+    return () => { clearInterval(timer); window.removeEventListener('herts-history', check); };
   }, [conversationId, active, cached, error]);
   async function older() {
     const first = currentPages.current[0]; if (loading.current || !first?.hasMore || first.order !== 'latest') return;

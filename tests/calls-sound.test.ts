@@ -11,7 +11,7 @@ it('starts from the gesture, fades quiet pulses, and stops the whole audio conte
   vi.useFakeTimers(); const f = fixture(); f.sound.start();
   expect(f.context.resume).toHaveBeenCalledOnce(); await Promise.resolve();
   expect(f.oscillator.start).toHaveBeenCalledOnce();
-  expect(f.gain.gain.linearRampToValueAtTime).toHaveBeenCalledWith(0.035, 1.04);
+  expect(f.gain.gain.linearRampToValueAtTime).toHaveBeenCalledWith(0.10, 1.04);
   await vi.advanceTimersByTimeAsync(4000); expect(f.oscillator.start).toHaveBeenCalledTimes(3);
   f.sound.stop(); await vi.advanceTimersByTimeAsync(4000);
   expect(f.context.close).toHaveBeenCalledOnce(); expect(f.oscillator.start).toHaveBeenCalledTimes(3);

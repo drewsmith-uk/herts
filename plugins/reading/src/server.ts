@@ -62,26 +62,29 @@ export default function activate(api: ServerServices): ServerPlugin {
         })();
         active.set(id, { version: item.downloadVersion, controller, promise });
         try {
-            return await promise;
+            const result = await promise;
+            if (!api.signal.aborted) queueMicrotask(prepare);
+            return result;
         }
         finally {
-            if (active.get(id)?.promise === promise)
-                active.delete(id);
+            if (active.get(id)?.promise === promise) active.delete(id);
         }
     }
     function prepare() {
         if (api.signal.aborted)
             return;
         const state = reading();
+        const items = new Map(state.items.map(item => [item.id, item]));
+        const keys = api.keys && new Set(api.keys('private:article:'));
         for (const [id, job] of active) {
-            const item = state.items.find(i => i.id === id);
+            const item = items.get(id);
             if (!item || !retainsArticle(item, state) || item.downloadVersion !== job.version)
                 job.controller.abort();
         }
         for (const item of state.items) {
             if (active.size >= 2)
                 break;
-            if (retainsArticle(item, state) && !active.has(item.id) && !api.get(`private:article:${item.id}`))
+            if (retainsArticle(item, state) && !active.has(item.id) && !(keys ? keys.has(`private:article:${item.id}`) : api.get(`private:article:${item.id}`)))
                 void get(item.id).catch(() => { });
         }
     }
@@ -116,21 +119,28 @@ export default function activate(api: ServerServices): ServerPlugin {
                             return { accepted: true, itemId: existing.id };
                         }
                     }
-                    const next = applyReadingOp(tx.get<ReadingState>('state') || emptyReading(), actual);
+                    const prior = tx.get<ReadingState>('state') || emptyReading();
+                    const next = applyReadingOp(prior, actual);
                     tx.put('state', next);
-                    for (const [key, article] of tx.entries<Article>('private:article:')) {
-                        const item = next.items.find(i => i.id === article.itemId);
-                        if (!item || !retainsArticle(item, next) || item.downloadVersion !== article.version)
-                            tx.delete(key);
+                    const byId = new Map(next.items.map(item => [item.id, item]));
+                    for (const old of prior.items) {
+                        const item = byId.get(old.id);
+                        if (!item || item.downloadVersion !== old.downloadVersion ||
+                            retainsArticle(old, prior) && !retainsArticle(item, next))
+                            tx.delete(`private:article:${old.id}`);
                     }
                     return { accepted: true, itemId: actual.itemId };
                 },
             } },
         queries: { article: input => get(uuid.parse(input.id)) },
-        start() { stopChanges = api.onChange(prepare); api.interval(prepare, 15000); prepare(); },
+        start() { stopChanges = api.onChange(prepare, true); api.interval(prepare, 60000); prepare(); },
         dispose() { stopChanges?.(); for (const job of active.values())
             job.controller.abort(); },
         conversation(context) { const item = reading().items.find(i => i.contextId === context.id); return item ? { title: item.title, route: `/reading-item/${item.id}` } : undefined; },
+        prepareConversationList(contexts) {
+            const state = reading();
+            return conversation => conversationReadingItems(conversation, state, contexts).length ? { filters: ['linked'] } : {};
+        },
         conversationList(conversation) { return conversationReadingItems(conversation, reading(), api.contexts()).length ? { filters: ['linked'] } : {}; },
     };
 }

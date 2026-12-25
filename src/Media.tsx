@@ -20,6 +20,7 @@ function Media({ media, conversationId, offset, index, order = 'oldest' }: { med
       const dataUrl = result.value.dataUrl;
       if (!active.current) return;
       setUrl(dataUrl);
+      if (result.storageError) setError('Free device storage and download again to save an offline copy.');
       if (result.cached) {
         const status = result.error instanceof ApiError ? result.error.status : undefined;
         const recovery = status === 404 ? 'The current file is unavailable. Ask Hermes to provide it again.'

@@ -13,6 +13,7 @@ export async function syntheticCall(context: BrowserContext) {
   await context.addInitScript(() => {
     const fixture = { events: [] as any[], tracks: [] as MediaStreamTrack[], peers: 0, closed: 0, autoClose: true, denyMicrophone: false, holdSession: false, blockSound: false, ready: false,
       tones: [] as AudioContext[], pulses: 0,
+      remoteTrack: (_track: MediaStreamTrack) => {},
       event: (_event: unknown) => {}, hidden: () => {} };
     (window as any).callFixture = fixture;
     const NativeAudioContext = window.AudioContext;
@@ -42,7 +43,9 @@ export async function syntheticCall(context: BrowserContext) {
     }
     class Peer extends EventTarget {
       iceGatheringState = 'complete'; connectionState = 'connected'; localDescription?: { sdp: string }; channel = new Channel();
-      constructor() { super(); fixture.peers++; fixture.event = event => this.channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
+      constructor() { super(); fixture.peers++;
+        fixture.remoteTrack = track => this.dispatchEvent(Object.assign(new Event('track'), { track }));
+        fixture.event = event => this.channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) })); }
       addTrack() {}
       createDataChannel() { return this.channel; }
       async createOffer() { return { type: 'offer', sdp: 'synthetic-offer\r\n' }; }

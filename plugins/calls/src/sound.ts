@@ -1,3 +1,5 @@
+const peakGain = 0.10;
+
 export class ConnectionSound {
   private context?: AudioContext;
   private timer?: ReturnType<typeof setInterval>;
@@ -14,8 +16,8 @@ export class ConnectionSound {
           const oscillator = context.createOscillator(), gain = context.createGain(), now = context.currentTime;
           oscillator.frequency.value = 440;
           gain.gain.setValueAtTime(0, now);
-          gain.gain.linearRampToValueAtTime(0.035, now + 0.04);
-          gain.gain.setValueAtTime(0.035, now + 0.2);
+          gain.gain.linearRampToValueAtTime(peakGain, now + 0.04);
+          gain.gain.setValueAtTime(peakGain, now + 0.2);
           gain.gain.linearRampToValueAtTime(0, now + 0.3);
           oscillator.connect(gain); gain.connect(context.destination);
           oscillator.onended = () => { oscillator.disconnect(); gain.disconnect(); };

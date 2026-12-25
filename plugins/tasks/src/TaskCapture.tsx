@@ -20,5 +20,5 @@ function TaskEntry({ spaceId, recordRequest, shared, id, saved }: { spaceId: str
   return <><MessageComposer docked capture context={entry.context} persist={entry.persist} prepare={prepare} owner={entry.owner}
     recordRequest={recordRequest} saveLabel="Save only" primaryAction="send" inputLabel="Add a task" sendLabel="Send to Hermes" allowSaveEmpty={!!entry.fields.title?.trim()}
     onSaved={async () => { await entry.complete(); if (shared || id) { history.replaceState(null, '', `/#${spacePath(spaceId)}`); dispatchEvent(new PopStateEvent('popstate')); } else saved(); }}
-    onSent={async () => { await entry.complete(); if (shared) history.replaceState(null, '', '/'); location.hash = `/task/${entry.id}`; }}/>{entry.error && <p role="alert">{entry.error}</p>}</>;
+    onSent={async () => { await entry.complete(true); if (shared) history.replaceState(null, '', '/'); location.hash = `/task/${entry.id}`; }}/>{entry.error && <p role="alert">{entry.error}</p>}</>;
 }

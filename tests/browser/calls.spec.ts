@@ -209,6 +209,53 @@ test('loading, failed status, retry, and offline conversation preserve controls 
   await context.setOffline(false);
 });
 
+for (const fallback of [false, true]) test(`incoming speech uses ${fallback ? 'native playback' : 'boosted playback'} and stops on hangup`, async ({ page, request }) => {
+  await openCalls(page, request);
+  await page.getByRole('button', { name: 'Start call', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Mute', exact: true })).toBeVisible();
+  await page.evaluate(async fallback => {
+    const fixture = (window as any).callFixture;
+    const input = new AudioContext();
+    await input.resume();
+    const tone = input.createOscillator(), level = input.createGain(), output = input.createMediaStreamDestination();
+    level.gain.value = 0.08;
+    tone.connect(level).connect(output);
+    tone.start();
+    const create = AudioContext.prototype.createDynamicsCompressor;
+    AudioContext.prototype.createDynamicsCompressor = function () {
+      fixture.playback = this;
+      if (fallback) throw new Error('Synthetic audio setup failure');
+      const compressor = create.call(this);
+      const meter = this.createAnalyser();
+      compressor.connect(meter);
+      fixture.peak = () => {
+        const samples = new Float32Array(meter.fftSize);
+        meter.getFloatTimeDomainData(samples);
+        return Math.max(...samples);
+      };
+      return compressor;
+    };
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () { fixture.player = this; return play.call(this); };
+    fixture.remote = output.stream.getAudioTracks()[0];
+    fixture.remoteTrack(fixture.remote);
+  }, fallback);
+  if (fallback) {
+    await expect.poll(() => page.evaluate(() => {
+      const { player, remote } = (window as any).callFixture;
+      return !player.paused && !player.muted && player.srcObject.getAudioTracks()[0] === remote;
+    })).toBe(true);
+  } else {
+    await expect.poll(() => page.evaluate(() => (window as any).callFixture.peak())).toBeGreaterThan(0.11);
+    expect(await page.evaluate(() => (window as any).callFixture.player.muted)).toBe(true);
+  }
+  await page.getByRole('button', { name: 'End call', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => {
+    const { playback, remote, player } = (window as any).callFixture;
+    return playback.state === 'closed' && remote.readyState === 'ended' && player.srcObject === null;
+  })).toBe(true);
+});
+
 test('connection sounds stop at readiness and greeting never repeats on navigation', async ({ page, request }) => {
   const linked = await openCalls(page, request);
   await page.evaluate(() => { (window as any).callFixture.holdSession = true; });
