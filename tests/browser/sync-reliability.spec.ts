@@ -6,6 +6,31 @@ const headers = { 'x-herts-request': '1' };
 test.describe('conversation recovery', () => {
   test.use({ serviceWorkers: 'block' });
 
+  test('a late first event stream catches a visibility change after the initial state read', async ({ page, request }) => {
+    const key = crypto.randomUUID(), title = 'Delayed stream ' + key;
+    const setHidden = async (hidden: boolean) => {
+      const data = { id: crypto.randomUUID(), key, aliases: [key], hidden, at: Date.now() };
+      expect((await request.post('/api/v1/conversations/visibility', { headers, data })).ok()).toBe(true);
+    };
+    await request.post('/__test/conversation-message', { headers, data: { id: key, title, text: 'Ready' } });
+    await setHidden(true);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/api/v1/events', async route => { await gate; await route.continue(); });
+    try {
+      await page.goto('/#/conversations');
+      await page.getByLabel('Show all').check();
+      await page.getByLabel('Search conversations').fill(title);
+      const item = page.locator(`[data-conversation-key="${key}"]`);
+      const badge = item.locator('.hidden-item-badge');
+      await expect(badge).toHaveText('Hidden');
+      await setHidden(false);
+      release();
+      await expect(badge).toHaveCount(0);
+      await expect(item).toBeVisible();
+    } finally { release(); await page.unrouteAll({ behavior: 'wait' }); }
+  });
+
   for (const same of [true, false]) test('a receipt preserves a second window draft ' + (same ? 'with identical text' : 'with an attachment'), async ({ page, context, request }) => {
     const id = crypto.randomUUID(), route = '/#/conversation/' + id;
     await request.post('/__test/conversation-message', { headers, data: { id, title: 'Draft test', text: 'Ready' } });

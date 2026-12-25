@@ -556,7 +556,12 @@ export async function initialise() {
             }, 150);
         });
         let opened = false;
-        events.addEventListener('open', () => { if (opened) recover(); opened = true; });
+        events.addEventListener('open', () => {
+            if (opened) recover();
+            // After an offline reload, the first state read can miss changes before the event stream opens.
+            else if (refreshing || lastBackgroundRefresh || syncFailures.has('state')) scheduleBackgroundRefresh();
+            opened = true;
+        });
         let timer: ReturnType<typeof setTimeout> | undefined;
         events.addEventListener('refresh', event => { if (event.data === 'initial' || document.hidden || timer)
             return; timer = setTimeout(() => { timer = undefined; window.dispatchEvent(new Event('herts-activity')); void refreshConnection(); scheduleBackgroundRefresh(); }, 150); });
